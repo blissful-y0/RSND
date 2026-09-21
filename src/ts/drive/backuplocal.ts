@@ -1,8 +1,10 @@
 import { alertError, alertStore, alertWait, alertMd, alertConfirm, alertConfirmMulti, alertClear, waitAlert, notifySuccess, notifyInfo, notifyError } from "../alert";
-import { downloadFile, LocalWriter, forageStorage } from "../globalApi.svelte";
+import { fetchArchivedCharactersInline } from "../characterArchive"
+import { downloadFile, LocalWriter, forageStorage, loadAssetManifestItems } from "../globalApi.svelte";
 import { encodeRisuSaveLegacy } from "../storage/risuSave";
 import { getDatabase, type Chat } from "../storage/database.svelte";
 import { fetchChatFromServer } from "../storage/chatStorage";
+import * as pluginStorageStore from "../plugins/pluginStorageStore";
 import { language } from "src/lang";
 
 function formatBytes(bytes: number): string {
@@ -186,6 +188,12 @@ export async function SavePartialLocalBackup(){
         }
     }
     
+    // Deactivated characters are not in db.characters; keep their profile images too.
+    for (const stub of db.nodeOnlyArchivedCharacters ?? []) {
+        if (stub?.image) {
+            assetMap.set(stub.image, { charName: stub.name ?? 'Unknown Character', assetName: 'Profile Image' })
+        }
+    }
     // User icon
     if (db.userIcon) {
         assetMap.set(db.userIcon, { charName: 'User Settings', assetName: 'User Icon' })
@@ -258,6 +266,23 @@ export async function SavePartialLocalBackup(){
     // Reassemble full chats from server for placeholders (runtime lazy load)
     alertWait(`Saving partial local backup... (Assembling chat data)`)
     const dbCopy = structuredClone({ ...db, account: undefined })
+    for (const module of dbCopy.modules ?? []) {
+        if (!module?.assetManifest) continue
+        module.assets = await loadAssetManifestItems(module.assetManifest) as [string, string, string][]
+        delete module.assetManifest
+    }
+    for (const char of dbCopy.characters ?? []) {
+        if (char?.additionalAssetManifest) {
+            char.additionalAssets = await loadAssetManifestItems(char.additionalAssetManifest) as [string, string, string][]
+            delete char.additionalAssetManifest
+        }
+    }
+    for (const persona of dbCopy.personas ?? []) {
+        const embedded = persona?.embeddedModule
+        if (!embedded?.assetManifest) continue
+        embedded.assets = await loadAssetManifestItems(embedded.assetManifest) as [string, string, string][]
+        delete embedded.assetManifest
+    }
     for (const char of dbCopy.characters) {
         for (let i = 0; i < char.chats.length; i++) {
             const chat = char.chats[i]
@@ -271,6 +296,23 @@ export async function SavePartialLocalBackup(){
             }
         }
     }
+    // Deactivated characters live server-side; the .bin must carry them as
+    // complete records exactly like the server export does. A missing payload
+    // aborts the backup instead of silently dropping the character.
+    if ((dbCopy.nodeOnlyArchivedCharacters ?? []).length > 0) {
+        alertWait(`Saving partial local backup... (Deactivated characters)`)
+        const inline = await fetchArchivedCharactersInline()
+        const present = new Set(dbCopy.characters.map((c) => c?.chaId))
+        for (const c of inline) {
+            if (!present.has(c.chaId)) dbCopy.characters.push(c)
+        }
+    }
+    delete dbCopy.nodeOnlyArchivedCharacters
+    // Plugin values live in the server kv, never in the client DB (the field
+    // is always {}). Importing a .bin replaces plugin storage wholesale, so
+    // the backup must carry every key or a restore wipes them.
+    alertWait(`Saving partial local backup... (Assembling plugin data)`)
+    dbCopy.pluginCustomStorage = await pluginStorageStore.snapshotAll()
     const dbData = encodeRisuSaveLegacy(dbCopy, 'compression')
 
     alertWait(`Saving partial local backup... (Saving database)`) 
@@ -307,10 +349,23 @@ export function LoadLocalBackup(){
             const file = input.files[0];
             input.remove();
             alertWait(`Loading local Backup... (Uploading ${file.name})`);
-            const result = await forageStorage.importBackup(file, (loaded, total) => {
-                const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
-                alertWait(`Loading local Backup... (${progress}%)`)
-            })
+            let result: Awaited<ReturnType<typeof forageStorage.importBackup>>
+            try {
+                result = await forageStorage.importBackup(file, (loaded, total) => {
+                    const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
+                    alertWait(`Loading local Backup... (${progress}%)`)
+                })
+            } catch (error) {
+                // The server rejected the file before replacing the database
+                // (encrypted upstream account backup, corrupt payload, ...).
+                // Explain why instead of surfacing it as an uncaught error.
+                console.error(error)
+                const code = (error as { code?: unknown })?.code
+                alertError(code === 'BACKUP_ENCRYPTED'
+                    ? language.errors.backupEncryptedAccount
+                    : String((error as Error)?.message ?? error))
+                return
+            }
             if (result.coldStorageFailed && result.coldStorageFailed > 0) {
                 alertError(`Warning: ${result.coldStorageFailed} character(s) could not be restored from cold storage. The imported save may be incomplete. The app will now reload.`)
                 await waitAlert()
@@ -407,7 +462,7 @@ export async function SaveServerBackup() {
             const bytesStr = formatBytes(bytes)
             alertWait(`${language.serverBackupSaving} (${pct}% - ${bytesStr})`)
         })
-        notifySuccess(language.serverBackupSaveSuccess(result.filename, formatBytes(result.size)))
+        notifySuccess(language.serverBackupSaveSuccess(result.filename, formatBytes(result.size), result.dir))
     } catch (error) {
         console.error(error)
         alertError(error instanceof Error ? error.message : 'Server backup failed')

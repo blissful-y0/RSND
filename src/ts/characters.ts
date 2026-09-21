@@ -2,6 +2,7 @@ import { get, writable } from "svelte/store";
 import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getCurrentChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
 import { ensureChatHydrated } from "./storage/chatStorage";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo } from "./alert";
+import { archiveCharacter } from "./characterArchive";
 import { loadingOverlayStore, chatDeselected } from "./stores.svelte";
 import { language } from "../lang";
 import { checkNullish, findCharacterbyId, findCharacterIndexbyId, getUserName, selectMultipleFile, selectSingleFile } from "./util";
@@ -698,16 +699,29 @@ export function createBlankChar():character{
 }
 
 
-export async function removeChar(identifier:string|number,name:string, type:'normal'|'permanent'|'permanentForce' = 'normal'){
+export function deselectCharacter() {
+    try {
+        localStorage.removeItem('risu-last-active-character')
+    } catch {
+        // Best effort only.
+    }
+    selectedCharID.set(-1)
+}
+
+export async function removeChar(identifier:string|number,name:string, type:'normal'|'permanent'|'permanentForce' = 'normal', arg:{ skipConfirm?: boolean } = {}){
     const db = getDatabase()
-    if(type !== 'permanentForce'){
-        const conf = await alertConfirm(language.removeConfirm + name)
+    // skipConfirm: bulk callers (character manager) confirm once for the whole set.
+    // Moving to the trash is reversible, so it asks once; permanent deletion asks twice.
+    if(type !== 'permanentForce' && !arg.skipConfirm){
+        const conf = await alertConfirm((type === 'normal' ? language.moveToTrashConfirm : language.removeConfirm) + name)
         if(!conf){
             return
         }
-        const conf2 = await alertConfirm(language.removeConfirm2 + name)
-        if(!conf2){
-            return
+        if(type === 'permanent'){
+            const conf2 = await alertConfirm(language.removeConfirm2 + name)
+            if(!conf2){
+                return
+            }
         }
     }
     let chars = db.characters
@@ -720,15 +734,17 @@ export async function removeChar(identifier:string|number,name:string, type:'nor
         return
     }
     if(type === 'normal'){
-        chars[index].trashTime = Date.now()
+        // Trash = deactivate + marker: the character leaves memory and the
+        // database blob like any deactivation (src/ts/characterArchive.ts).
+        // Bulk callers confirmed once already; they also get one summary instead of a toast per character.
+        await archiveCharacter(index, { skipConfirm: true, trash: true, silent: arg.skipConfirm })
+        return
     }
-    else{
-        chars.splice(index, 1)
-    }
+    chars.splice(index, 1)
     checkCharOrder()
     db.characters = chars
     requiresFullEncoderReload.state = true
-    selectedCharID.set(-1)
+    deselectCharacter()
 }
 
 export async function addCharacter(arg:{
@@ -738,7 +754,7 @@ export async function addCharacter(arg:{
     const reseter = arg.reseter ?? (() => {})
     const r = await alertAddCharacter()
     if(r === 'importFromRealm'){
-        selectedCharID.set(-1)
+        deselectCharacter()
         OpenRealmStore.set(true)
         MobileGUIStack.set(0)
         return
@@ -779,6 +795,15 @@ export function changeChar(index: number, arg:{
       updateInteraction: true,
     });
     selectedCharID.set(index);
+
+    // Remember only canonical, successfully selected characters.
+    // Android/Firefox may recreate the tab while PocketRisu is backgrounded.
+    try {
+        if (char?.chaId) {
+            localStorage.setItem('risu-last-active-character', char.chaId)
+        }
+    } catch { /* best effort only */ }
+
     const chat = getCurrentChat()
     if(chat){
         if(chat._placeholder){

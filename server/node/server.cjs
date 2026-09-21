@@ -6,7 +6,7 @@ const path = require('path');
 const net = require('net');
 const compression = require('compression');
 const htmlparser = require('node-html-parser');
-const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync } = require('fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync } = require('fs');
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
@@ -24,7 +24,7 @@ const getVips = () => {
     return _vipsPromise
 }
 const { kvGet, kvSet, kvDel, kvList,
-        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
+        kvDelPrefix, kvListWithSizes, kvListWithSizesAndUpdatedAt, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
         gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
@@ -33,6 +33,19 @@ const {
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
 const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks } = require('./utils.cjs');
+const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
+const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
+const pluginStorage = require('./plugin-storage-store.cjs');
+const { createAssetManifestStore } = require('./assetManifestStore.cjs');
+const {
+    stripAssetManifests,
+    hydrateAssetManifests,
+    findAssetManifestLossOwners,
+    assetManifestSummary,
+    moduleOwnerId,
+    characterOwnerId,
+    personaOwnerId,
+} = require('./assetManifestMigration.cjs');
 const { spawn, execSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
@@ -52,10 +65,17 @@ const enablePatchSync = true;
 // In-memory database cache for patch-based sync
 // dbCache stores the STRIPPED (stubs-only) version matching what the client sees.
 // fullChatStore keeps the actual chat data keyed by chaId→chatId.
+// Invariant: server code never mutates a cached database's nested branches
+// in place. /api/patch derives the next root via clonePatchSnapshot (untouched
+// top-level branches are shared with the previous root) and keeps per-branch
+// hashes in databasePatchHashCache keyed on the root object — an in-place edit
+// would silently alias into the previous snapshot and leave a stale hash.
+// Replace the branch (or the whole root) instead.
 let dbCache = {};
 let saveTimers = {};
 const SAVE_INTERVAL = 5000;
 let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
+const databasePatchHashCache = createPatchHashCache(calculateHash);
 
 // ETag for database.bin
 let dbEtag = null;
@@ -68,6 +88,30 @@ function computeDatabaseEtagFromObject(databaseObject) {
     return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
 }
 
+// Per-root-key and per-character hashes of a client-view database, in the
+// hex form RisuSavePatcher.describeHashMismatch compares against its own
+// baseline. Characters are keyed by chaId (or `#index` when missing); the
+// first occurrence of a repeated id wins and the repeats are listed so the
+// client sees a stable pair instead of a last-writer-wins collision.
+function databaseHashDiagnostics(databaseObject) {
+    const keyHashes = {};
+    for (const [key, value] of Object.entries(databasePatchHashCache.keyHashes(databaseObject))) {
+        keyHashes[key] = value.toString(16);
+    }
+    const characterHashes = {};
+    const duplicateCharIds = [];
+    const characters = Array.isArray(databaseObject?.characters) ? databaseObject.characters : [];
+    characters.forEach((character, index) => {
+        const id = typeof character?.chaId === 'string' && character.chaId ? character.chaId : `#${index}`;
+        if (Object.prototype.hasOwnProperty.call(characterHashes, id)) {
+            duplicateCharIds.push(id);
+            return;
+        }
+        characterHashes[id] = calculateHash(character).toString(16);
+    });
+    return { keyHashes, characterHashes, duplicateCharIds };
+}
+
 let storageOperationQueue = Promise.resolve();
 function queueStorageOperation(operation) {
     const operationRun = storageOperationQueue.then(operation, operation);
@@ -76,6 +120,11 @@ function queueStorageOperation(operation) {
 }
 
 const DB_HEX_KEY = Buffer.from('database/database.bin', 'utf-8').toString('hex');
+const assetManifestStore = createAssetManifestStore(sqliteDb, {
+    maxCacheBytes: process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES
+        ? Number(process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES)
+        : undefined,
+});
 
 // ─── Persist failure tracking (Stage 1 visibility) ───────────────────────────
 // Debounced persist runs in setTimeout, so failures cannot be returned in the
@@ -161,10 +210,12 @@ function trimSnapshotsToLimits() {
     // Size each snapshot by its marginal disk cost (chunks not shared with the
     // live blob), not its logical size — chunked snapshots share chunks, so a
     // logical measure would over-trim ones that cost almost nothing on disk.
-    const entries = kvList(DB_BACKUP_PREFIX)
+    const entries = listSnapshotKeys()
         .map((key) => {
             const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
-            return { key, size: snapshotFootprint(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+            // Plugin bytes are marginal too: blobs only this snapshot references
+            // (see plugin-storage-store.cjs snapshotBytes).
+            return { key, size: snapshotFootprint(key) + snapshotPluginBytes(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
         })
         .sort((a, b) => b.ts - a.ts);
 
@@ -181,8 +232,39 @@ function trimSnapshotsToLimits() {
             toDelete.push(e.key);
         }
     }
-    for (const key of toDelete) kvDel(key);
+    for (const key of toDelete) deleteSnapshot(key);
     return { kept: entries.length - toDelete.length, removed: toDelete.length };
+}
+
+// ── Snapshot ↔ plugin storage ───────────────────────────────────────────────
+// The blob under database/dbbackup-* holds an empty pluginCustomStorage once
+// the split has run, so every snapshot also carries a content-addressed map
+// of the plugin-storage/ rows (see plugin-storage-store.cjs snapshotTo).
+// These helpers keep the two halves created, sized, deleted and restored
+// together. snapshotPluginBytes is the marginal cost (blobs only that
+// snapshot references + its map row); dropping a snapshot GCs its unique
+// blobs in the same transaction.
+// Only the exact `database/dbbackup-<digits>.bin` shape names a snapshot. A
+// looser check (prefix + strip 4 chars) let `dbbackup-1234xxxx` map to plugin
+// id `1234` and GC another snapshot's blobs while its DB blob stayed behind.
+function isSnapshotKey(key) {
+    return typeof key === 'string' && DB_BACKUP_KEY_RE.test(key);
+}
+
+function snapshotPluginId(key) {
+    const m = typeof key === 'string' ? DB_BACKUP_KEY_RE.exec(key) : null;
+    if (!m) throw new Error(`Not a snapshot key: ${key}`);
+    return m[1];
+}
+
+function snapshotPluginBytes(key) {
+    return pluginStorage.snapshotBytes(snapshotPluginId(key));
+}
+
+function deleteSnapshot(key) {
+    const id = snapshotPluginId(key);
+    kvDel(key);
+    pluginStorage.dropSnapshot(id);
 }
 
 // Current snapshot count + two totals:
@@ -192,25 +274,47 @@ function trimSnapshotsToLimits() {
 //   logicalBytes — sum of each snapshot's full logical size (kvSize), i.e. what
 //                  the snapshots would cost WITHOUT dedup. Drives the "saved by
 //                  deduplication" figure; never used for trimming.
+function listSnapshotKeys() {
+    return kvList(DB_BACKUP_PREFIX).filter(isSnapshotKey);
+}
+
 function snapshotUsage() {
-    const keys = kvList(DB_BACKUP_PREFIX);
+    const keys = listSnapshotKeys();
     let bytes = 0, logicalBytes = 0;
     for (const k of keys) {
-        bytes += snapshotFootprint(k);
-        logicalBytes += (kvSize(k) || 0);
+        const id = snapshotPluginId(k);
+        bytes += snapshotFootprint(k) + pluginStorage.snapshotBytes(id);
+        logicalBytes += (kvSize(k) || 0) + pluginStorage.snapshotLogicalBytes(id);
     }
     return { count: keys.length, bytes, logicalBytes };
 }
 
-function createBackupAndRotate() {
+// `force` skips the cooldown — used before one-way migrations, where a
+// snapshot of the pre-migration blob is the only rollback path.
+function createBackupAndRotate({ force = false } = {}) {
     const now = Date.now();
-    if (lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
+    if (!force && lastBackupTime && now - lastBackupTime < BACKUP_INTERVAL_MS) {
         return;
     }
-    lastBackupTime = now;
+    // Nothing to snapshot before the first database exists (fresh install
+    // importing a backup). kvCopyValue would silently skip the blob while
+    // snapshotTo still wrote a plugin-storage map row, leaving an orphan map
+    // with no snapshot behind it. The cooldown still advances, as it always
+    // has for this attempt.
+    if (kvSize('database/database.bin') === null) {
+        lastBackupTime = now;
+        return;
+    }
 
     const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
-    kvCopyValue('database/database.bin', backupKey);
+    // Blob + plugin rows land atomically so a snapshot never exists half-made.
+    sqliteDb.transaction(() => {
+        kvCopyValue('database/database.bin', backupKey);
+        pluginStorage.snapshotTo(snapshotPluginId(backupKey));
+    })();
+    // Advance the cooldown only once the snapshot is committed: a throw above
+    // must not suppress the next attempt for the whole interval.
+    lastBackupTime = now;
     trimSnapshotsToLimits();
 }
 
@@ -225,12 +329,63 @@ async function flushPendingDb() {
             const raw = kvGet('database/database.bin');
             if (raw) {
                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
+                const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
                 kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
             }
         }
         createBackupAndRotate();
     }
+}
+
+// ── /api/patch × plugin storage ─────────────────────────────────────────────
+// During the mixed old/new client window, an older client still patches
+// `/pluginCustomStorage/<key>` in database.bin. Applying those to dbCache
+// would land them in the blob, where the next cold decode discards them
+// (kv-wins re-migration). So direct-child add/replace/remove ops are routed
+// to the kv store and stripped from the DB patch; anything else touching the
+// subtree (deeper paths, the field itself, move/copy/test) is rejected so
+// the client falls back to a full write, which splits DB-wins.
+const PLUGIN_STORAGE_POINTER = '/pluginCustomStorage';
+const PLUGIN_STORAGE_KV_OPS = new Set(['add', 'replace', 'remove']);
+
+function partitionPluginStorageOps(patch) {
+    const kvOps = [];
+    const rejected = [];
+    const rest = [];
+    for (const op of Array.isArray(patch) ? patch : []) {
+        const path = typeof op?.path === 'string' ? op.path : '';
+        const from = typeof op?.from === 'string' ? op.from : '';
+        const inSubtree = (p) => p === PLUGIN_STORAGE_POINTER || p.startsWith(`${PLUGIN_STORAGE_POINTER}/`);
+        if (!inSubtree(path) && !inSubtree(from)) {
+            rest.push(op);
+            continue;
+        }
+        const tail = path.slice(PLUGIN_STORAGE_POINTER.length + 1);
+        const directChild = path.startsWith(`${PLUGIN_STORAGE_POINTER}/`) && !tail.includes('/');
+        if (directChild && PLUGIN_STORAGE_KV_OPS.has(op.op) && !from) {
+            kvOps.push({ op: op.op, key: decodePointerSegment(tail), value: op.value });
+        } else {
+            rejected.push(op);
+        }
+    }
+    return { kvOps, rejected, rest };
+}
+
+// Cold-load database.bin into dbCache (stripped) + fullChatStore. Every
+// caller must run this inside queueStorageOperation: /api/read used to decode
+// outside the queue, so a concurrent /api/patch could cold-load, apply and
+// cache first, then be overwritten by the read's older snapshot — losing an
+// acknowledged patch on the next persist. Re-checks the cache inside the
+// queue so a load that already happened while waiting is not repeated.
+// Returns false when there is no blob on disk.
+async function loadDbCacheIfMissing({ createBackup = false } = {}) {
+    if (dbCache[DB_HEX_KEY]) return true;
+    const raw = kvGet('database/database.bin');
+    if (!raw) return false;
+    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, { createBackup });
+    initChatStore(dbObj);
+    dbCache[DB_HEX_KEY] = normalizeJSON(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
+    return true;
 }
 
 function invalidateDbCache() {
@@ -314,8 +469,44 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         }
     }
 
+    // One-time move of pluginCustomStorage into kv (plugin-storage/*). Runs on
+    // every cold decode (boot, /api/read, /api/patch, import, snapshot restore)
+    // so a blob written by an older build or upstream is split on first load.
+    // Throws leave dbObj and the blob untouched; the next load retries.
+    // Not on the migrationResult failure path: a failed migration keeps the
+    // data in the blob, which is still a fully working state.
+    // kvWinsOnRemigration: if the marker already exists, the blob still
+    // holding data means the emptied blob never persisted; kv has since been
+    // the live copy, so it must not be clobbered (see store comment).
+    let pluginSplit = false;
+    try {
+        const pluginMigration = pluginStorage.migrateFromDb(dbObj, {
+            createSnapshot: () => createBackupAndRotate({ force: true }),
+            kvWinsOnRemigration: true,
+        });
+        if (pluginMigration.migrated) {
+            dbObj.pluginCustomStorage = {};
+            needsPersist = true;
+            pluginSplit = true;
+            logger.info(`[PluginStorage] Migrated ${pluginMigration.keys} key(s), ${(pluginMigration.bytes / 1024 / 1024).toFixed(1)}MB from database.bin to kv`);
+        }
+    } catch (e) {
+        logger.error('[PluginStorage] Migration failed; plugin data stays in database.bin', e);
+    }
+
     if (needsPersist) {
-        kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(dbObj)));
+        try {
+            kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(dbObj)));
+        } catch (e) {
+            // The split already committed to kv, so the decoded (emptied) DB is
+            // the correct live state even if the blob could not be rewritten
+            // (e.g. size limit). Serve it rather than failing the request;
+            // the next cold decode re-splits the stale blob kv-wins.
+            if (!pluginSplit) throw e;
+            logger.error('[PluginStorage] Blob persist after split failed; serving from kv', e);
+            recordPersistFailure(e, 'decode:plugin-split');
+            return dbObj;
+        }
         if (createBackup) {
             createBackupAndRotate();
         }
@@ -400,6 +591,24 @@ function stripChatsFromDb(dbObj) {
         return { ...char, chats: char.chats.map(chatToStub) };
     });
     return stripped;
+}
+
+/**
+ * Browser runtime view: chat bodies and large asset-reference arrays are kept
+ * server-side. The on-disk database remains legacy-compatible until the
+ * explicit slim-database cutover is implemented and verified.
+ */
+function stripDatabaseForClient(dbObj, { reconcileManifests = false } = {}) {
+    const chatStripped = stripChatsFromDb(dbObj);
+    return stripAssetManifests(chatStripped, assetManifestStore, {
+        activate: reconcileManifests ? 'reconcile' : true,
+    }).db;
+}
+
+/** Rebuild the exact legacy shape before any database.bin disk write. */
+function hydrateDatabaseForDisk(clientDb) {
+    const chatsHydrated = reassembleFullDb(clientDb);
+    return hydrateAssetManifests(chatsHydrated, assetManifestStore);
 }
 
 /**
@@ -678,7 +887,7 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
     const strippedDb = dbCache[filePath];
     if (!strippedDb) return;
     await ensureChatStore();
-    const fullDb = reassembleFullDb(strippedDb);
+    const fullDb = hydrateDatabaseForDisk(strippedDb);
 
     // Disk protection guard: abort persist when reassemble produced metadata-only
     // chats. Writing them would lock the loss in (next /api/read returns the
@@ -694,6 +903,21 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
                 + `would silently strip messages on disk. sample=[${sample}]`
             );
             recordPersistFailure(err, 'persistDbCacheWithChats:stub-flag-loss');
+            delete dbCache[filePath];
+            throw err;
+        }
+        // A character that came back from the archive without /activate in
+        // this process (e.g. server restarted in between) still has bodiless
+        // `_stub` chats after reassembly. Writing them would strand the
+        // character; its payload is intact in kv, so refuse and let the
+        // client re-activate.
+        const unmerged = findUnmergedArchivedChats(fullDb);
+        if (unmerged.length > 0) {
+            const err = new Error(
+                `persist aborted: ${unmerged.length} deactivated character(s) returned without their chats — `
+                + `re-activate them. sample=[${unmerged.slice(0, 3).join(', ')}]`
+            );
+            recordPersistFailure(err, 'persistDbCacheWithChats:archive-unmerged');
             delete dbCache[filePath];
             throw err;
         }
@@ -718,6 +942,80 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
     if (decodedKey === 'database/database.bin') {
         initChatStore(fullDb);
     }
+}
+
+function scheduleDatabasePersist(source = 'database') {
+    if (saveTimers[DB_HEX_KEY]) clearTimeout(saveTimers[DB_HEX_KEY]);
+    const timer = setTimeout(() => {
+        queueStorageOperation(async () => {
+            if (saveTimers[DB_HEX_KEY] !== timer) return;
+            try {
+                await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+                clearPersistFailure();
+                try { createBackupAndRotate(); }
+                catch (backupError) { logger.warn(`[${source}] Backup rotation failed:`, backupError); }
+            } catch (error) {
+                logger.error(`[${source}] Error saving database.bin:`, error);
+                recordPersistFailure(error, source);
+            } finally {
+                if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
+            }
+        }).catch((error) => logger.error(`[${source}] Storage queue failed:`, error));
+    }, SAVE_INTERVAL);
+    saveTimers[DB_HEX_KEY] = timer;
+}
+
+// Manifest edits need the canonical client-view cache. Reuses the shared cold
+// loader so the decode/strip path stays identical to /api/read and /api/patch;
+// callers must already hold the storage queue.
+async function ensureDatabaseCache() {
+    if (!(await loadDbCacheIfMissing())) throw new Error('Database not found');
+    return dbCache[DB_HEX_KEY];
+}
+
+function locateAssetManifestOwner(database, kind, ownerId) {
+    if (kind === 'module') {
+        const index = (database.modules || []).findIndex((owner, i) => moduleOwnerId(owner, i) === ownerId);
+        return { collectionKey: 'modules', index, descriptorKey: 'assetManifest', nested: false };
+    }
+    if (kind === 'character') {
+        const index = (database.characters || []).findIndex((owner, i) => characterOwnerId(owner, i) === ownerId);
+        return { collectionKey: 'characters', index, descriptorKey: 'additionalAssetManifest', nested: false };
+    }
+    if (kind === 'persona-module') {
+        const index = (database.personas || []).findIndex((owner, i) => personaOwnerId(owner, i) === ownerId);
+        return { collectionKey: 'personas', index, descriptorKey: 'assetManifest', nested: true };
+    }
+    return null;
+}
+
+function replaceCachedAssetManifestDescriptor(database, kind, ownerId, descriptor) {
+    const location = locateAssetManifestOwner(database, kind, ownerId);
+    if (!location || location.index < 0) {
+        const error = new Error(`Asset manifest owner not found in database cache: ${kind}/${ownerId}`);
+        error.code = 'MANIFEST_VALIDATION';
+        throw error;
+    }
+    const currentList = database[location.collectionKey];
+    const currentOwner = currentList[location.index];
+    let nextOwner;
+    if (location.nested) {
+        nextOwner = {
+            ...currentOwner,
+            embeddedModule: {
+                ...currentOwner.embeddedModule,
+                [location.descriptorKey]: descriptor,
+            },
+        };
+    } else {
+        nextOwner = { ...currentOwner, [location.descriptorKey]: descriptor };
+    }
+    const nextList = currentList.slice();
+    nextList[location.index] = nextOwner;
+    return {
+        nextDatabase: { ...database, [location.collectionKey]: nextList },
+        collectionKey: location.collectionKey,
+    };
 }
 
 function shouldCompress(req, res) {
@@ -764,6 +1062,91 @@ app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
 }));
 app.use(express.static(path.join(process.cwd(), 'dist'), {index: false, maxAge: 0}));
 app.use(express.json({ limit: '100mb' }));
+
+// PocketRisu -> Termux native Android notification
+app.post('/api/termux-notify', async (req, res) => {
+    if (!await checkAuth(req, res)) return;
+
+    // A request relayed through a local reverse proxy arrives with a loopback
+    // remoteAddress even when the browser is remote, so any forwarded request
+    // counts as non-local.
+    const addr = String(req.socket.remoteAddress || '');
+    const isLoopback =
+        !req.headers['x-forwarded-for'] && (
+            addr === '127.0.0.1' ||
+            addr === '::1' ||
+            addr === '::ffff:127.0.0.1'
+        );
+
+    if (!isLoopback) {
+        return res.status(403).json({ error: 'localhost only' });
+    }
+
+    const prefix = process.env.PREFIX;
+
+    if (!prefix) {
+        return res.status(503).json({
+            error: 'Termux environment not available'
+        });
+    }
+
+    const bin = path.join(prefix, 'bin', 'termux-notification');
+
+    if (!existsSync(bin)) {
+        return res.status(503).json({
+            error: 'termux-notification not installed'
+        });
+    }
+
+    const elapsedMs = Number(req.body?.elapsedMs);
+
+    const elapsedText = Number.isFinite(elapsedMs)
+        ? `${(elapsedMs / 1000).toFixed(1)}s`
+        : 'time unavailable';
+
+    const character =
+        typeof req.body?.character === 'string'
+            ? req.body.character.trim().slice(0, 80)
+            : '';
+
+    const title = character
+        ? `PocketRisu · ${character}`
+        : 'PocketRisu';
+
+    // Reuse one notification slot so repeated responses do not stack.
+    const child = spawn(bin, [
+        '--id', '8472',
+        '--title', title,
+        '--content', `Response complete · ${elapsedText}`,
+        '--priority', 'high',
+        '--sound'
+    ], {
+        stdio: 'ignore'
+    });
+
+    let replied = false;
+
+    child.once('error', (error) => {
+        console.error('[TermuxNotify]', error);
+
+        if (!replied) {
+            replied = true;
+            res.status(500).json({
+                error: 'notification failed'
+            });
+        }
+    });
+
+    child.once('close', (code) => {
+        if (!replied) {
+            replied = true;
+            res.status(code === 0 ? 200 : 500).json({
+                ok: code === 0
+            });
+        }
+    });
+});
+
 app.use((req, res, next) => {
     // Skip express.raw() for backup import — it must stream, not buffer into memory
     if (req.path === '/api/backup/import') return next();
@@ -826,6 +1209,37 @@ if(!existsSync(backupsDir)){
 }
 writeBackupPathMarker(backupsDir);
 const BACKUP_FILENAME_REGEX = /^risu-backup-\d+\.bin$/;
+
+// A server restart mid-save (the update popup lets a user start a backup and
+// then update) leaves `risu-backup-<ts>.bin.tmp` behind: invisible in the
+// backup list, never cleaned. Sweep only stale ones — a fresh .tmp may belong
+// to a save still running in another instance.
+function sweepStaleBackupTmp() {
+    const STALE_MS = 60 * 60 * 1000;
+    try {
+        for (const name of readdirSync(backupsDir)) {
+            if (!/^risu-backup-\d+\.bin\.tmp$/.test(name)) continue;
+            const full = path.join(backupsDir, name);
+            try {
+                if (Date.now() - statSync(full).mtimeMs < STALE_MS) continue;
+                unlinkSync(full);
+                console.log(`[Server Backup] Removed stale temp file: ${name}`);
+            } catch { /* in use or already gone */ }
+        }
+    } catch { /* directory unreadable: nothing to sweep */ }
+}
+sweepStaleBackupTmp();
+
+// Top-level app-root entry holding a custom backup directory (null when the
+// directory is the default, outside the app root, or inside managed files),
+// so an in-app self-update preserves it exactly like scripts/updater.cjs does.
+function customBackupKeepEntry(rootDir) {
+    const rel = path.relative(rootDir, path.resolve(backupsDir));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    const top = rel.split(path.sep)[0];
+    if (!top || MANAGED_BACKUP_PATH_ROOTS.has(top)) return null;
+    return top;
+}
 
 const passwordPath = path.join(process.cwd(), 'save', '__password')
 if(existsSync(passwordPath)){
@@ -1507,6 +1921,13 @@ const dashboardStatsRouteLimiter = rateLimit({
     validate: { xForwardedForHeader: false }
 });
 
+// Hex `file-path` headers are case-insensitive to decode but dbCache is keyed
+// by the raw string, so an upper-case header would get its own cache entry
+// and dodge every check that reads the canonical (lower-case) key.
+function normalizeFilePathHeader(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : value;
+}
+
 function isHex(str) {
     return hexRegex.test(str.toUpperCase().trim()) || str === '__password';
 }
@@ -1556,6 +1977,42 @@ function createTimeoutController(timeoutMs) {
     return {
         signal: controller.signal,
         cleanup: () => clearTimeout(timer)
+    };
+}
+
+// /proxy2 inactivity bound (issue #84). The total timeout above only exists
+// when the client sends risu-timeout-ms (local-network requests do; plugin
+// nativeFetch and image generation do not), so a half-open upstream or a
+// middlebox that swallowed the connection used to leave the relay — and the
+// browser reader behind it — waiting forever. This aborts the upstream fetch
+// when nothing has arrived for PROXY_IDLE_TIMEOUT_MS: armed at request start
+// (covers the pre-header silence) and re-armed on every body chunk. Generous
+// on purpose — thinking models stay silent for minutes before the first byte.
+const PROXY_IDLE_TIMEOUT_MS = 600000;
+
+function createIdleWatchdog(idleMs, totalSignal) {
+    const controller = new AbortController();
+    let timer = null;
+    let firedIdle = false;
+    const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { firedIdle = true; controller.abort(); }, idleMs);
+    };
+    const onTotal = () => controller.abort();
+    totalSignal?.addEventListener('abort', onTotal, { once: true });
+    arm();
+    return {
+        signal: controller.signal,
+        idle: () => firedIdle,
+        touch: arm,
+        // Resets the idle timer on every chunk that flows through the relay.
+        transform: () => new Transform({
+            transform(chunk, _enc, cb) { arm(); cb(null, chunk); }
+        }),
+        cleanup: () => {
+            clearTimeout(timer);
+            totalSignal?.removeEventListener('abort', onTotal);
+        }
     };
 }
 
@@ -2197,6 +2654,42 @@ function parseBackupChunk(buffer, onEntry) {
     return buffer.subarray(offset);
 }
 
+// ─── Backup import guards ───────────────────────────────────────────────────
+
+function backupImportError(message, code) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
+// Upstream RisuAI (web build, account sync) has encrypted database.risudat in
+// its local backups since v2026.6.102 (kwaroran/RisuAI d0548267). The key is
+// fetched from sv.risuai.xyz per backup and is not obtainable from here.
+const BACKUP_ENCRYPTED_MESSAGE =
+    'This backup was exported from RisuAI while logged in to a web account (sync), so its database is encrypted and cannot be imported. ' +
+    'In RisuAI, log out of the account (your data is moved to the device) or use Partial Backup, then export again. Your existing database was not replaced.';
+
+// decodeRisuSave has lenient fallbacks that can turn random bytes into a
+// msgpack primitive instead of throwing, so the result must also be an object.
+async function assertBackupDatabaseDecodable(raw) {
+    let decoded;
+    try {
+        decoded = await decodeRisuSave(raw);
+    } catch (error) {
+        throw backupImportError(
+            `Backup database could not be decoded (${error?.message || error}). The file may be corrupted or encrypted. Your existing database was not replaced.`,
+            'BACKUP_DATABASE_UNREADABLE'
+        );
+    }
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+        throw backupImportError(
+            'Backup database is not a RisuAI database. The file may be corrupted or encrypted. Your existing database was not replaced.',
+            'BACKUP_DATABASE_UNREADABLE'
+        );
+    }
+    return decoded;
+}
+
 // ─── Shared backup import logic ─────────────────────────────────────────────
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
 async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
@@ -2206,10 +2699,16 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     let pendingChunks = [];
     let pendingTotal = 0;
     let nextEntryThreshold = 8;
-    let hasDatabase = false;
+    // database.risudat is held back and written only after the whole stream
+    // was read and the payload proved decodable (see below the loop).
+    let pendingDatabase = null;
+    // Set when the upstream encryption marker is seen. The upload is then
+    // only drained: replying while the client is still sending makes the
+    // browser (and Node's fetch) report a connection reset instead of
+    // delivering the error event, so the rejection waits for the stream end.
+    let encryptedMarker = false;
     let assetsRestored = 0;
     let bytesReceived = 0;
-    let importedDatabaseBuffer = null;
     const importedAssetKeys = new Set();
     const seenEntryNames = new Set();
     const importedInlayIds = new Set();
@@ -2253,7 +2752,10 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     }
 
     await flushPendingDb();
-    createBackupAndRotate();
+    // Always snapshot the live database right before it is replaced. The
+    // default cooldown could skip this when an autosave snapshot landed
+    // within the last few minutes, leaving no pre-import copy to restore.
+    createBackupAndRotate({ force: true });
 
     sqliteDb.pragma('synchronous = OFF');
 
@@ -2264,6 +2766,10 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     kvDelPrefix('inlay_meta/');
     kvDelPrefix('inlay_info/');
     kvDelPrefix('coldstorage/');
+    // archive/ and archive-meta/ rows are deliberately NOT wiped: the imported
+    // database is inlined and references none of them, and the pre-import
+    // snapshot may still. They become orphan rows for the dashboard purge.
+    // NOTE: plugin-storage/ is NOT cleared here — see the final COMMIT below.
     // Composer drafts are session/device-local and not carried in the backup;
     // wipe stale ones so an old snapshot's chats don't resurrect later drafts.
     kvDelPrefix('drafts/');
@@ -2299,6 +2805,7 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
             pendingTotal = 0;
 
             const remaining = parseBackupChunk(buffer, (name, data) => {
+                if (encryptedMarker) return;
                 if (seenEntryNames.has(name)) {
                     throw new Error(`Duplicate backup entry: ${name}`);
                 }
@@ -2364,18 +2871,32 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
                     }
                 } else if (name.startsWith('inlay_thumb/')) {
                     // Skip deprecated thumbnail entries from legacy backups
+                } else if (name === 'encryption.risudat') {
+                    // Upstream RisuAI (web build, account sync) writes this
+                    // marker when database.risudat is AES-GCM encrypted with
+                    // a key only sv.risuai.xyz hands out. We cannot read it,
+                    // and storing the ciphertext bricked the instance on the
+                    // next boot, so nothing after this marker is stored and
+                    // the import is rejected once the upload has been read.
+                    let meta = null;
+                    try { meta = JSON.parse(data.toString('utf-8')); } catch (_) {}
+                    if (meta?.type === 'account') {
+                        encryptedMarker = true;
+                    }
+                    // Unknown marker shape: upstream ignores it and loads the
+                    // database as-is, so do the same — the decode check
+                    // below the loop still guards against garbage.
                 } else {
                     const storageKey = resolveBackupStorageKey(name);
-                    const storageValue = storageKey.startsWith('coldstorage/')
-                        ? encodeColdStorageCanonicalBuffer(
-                            parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
-                        )
-                        : data;
-                    kvSet(storageKey, storageValue);
                     if (storageKey === 'database/database.bin') {
-                        hasDatabase = true;
-                        importedDatabaseBuffer = Buffer.from(storageValue);
+                        pendingDatabase = Buffer.from(data);
                     } else {
+                        const storageValue = storageKey.startsWith('coldstorage/')
+                            ? encodeColdStorageCanonicalBuffer(
+                                parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
+                            )
+                            : data;
+                        kvSet(storageKey, storageValue);
                         assetsRestored += 1;
                         if (storageKey.startsWith('assets/')) {
                             importedAssetKeys.add(storageKey);
@@ -2404,22 +2925,23 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
             }
         }
 
+        if (encryptedMarker) {
+            throw backupImportError(BACKUP_ENCRYPTED_MESSAGE, 'BACKUP_ENCRYPTED');
+        }
         if (pendingTotal > 0) {
             throw new Error('Backup stream ended with incomplete entry');
         }
-        if (!hasDatabase) {
+        if (!pendingDatabase) {
             throw new Error('Backup does not contain database.risudat');
         }
         // Validate before the only COMMIT.  A .bin containing a database but
         // only some of its referenced assets is not a restorable backup.  The
         // old importer accepted it after deleting the existing asset namespace,
         // which made a partial export look like a successful restore.
-        let importedDatabase;
-        try {
-            importedDatabase = await decodeRisuSave(importedDatabaseBuffer);
-        } catch (decodeError) {
-            throw new Error(`Backup database could not be decoded: ${decodeError?.message || decodeError}`);
-        }
+        // assertBackupDatabaseDecodable also rejects leniently-decoded
+        // primitives and returns the already-decoded object for the asset
+        // completeness check, keeping database.bin pending until all guards pass.
+        const importedDatabase = await assertBackupDatabaseDecodable(pendingDatabase);
         const referencedAssetKeys = collectReferencedAssetKeys(importedDatabase);
         const missingAssetKeys = Array.from(referencedAssetKeys)
             .filter((key) => !importedAssetKeys.has(key))
@@ -2431,11 +2953,22 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
                 (sample ? ` (${sample}${missingAssetKeys.length > 3 ? ', ...' : ''})` : '')
             );
         }
+        kvSet('database/database.bin', pendingDatabase);
         for (const [id, info] of legacyInlayInfoMap.entries()) {
             if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
                 writeStagingSidecarSync(id, info);
             }
         }
+        // Backup = full replace, same as assets/. The .bin carries plugin
+        // storage inside database.risudat (export reassembles it there, never
+        // as kv entries), so decodeDatabaseWithPersistentChatIds below
+        // re-splits it. Cleared only in the FINAL transaction, after the
+        // stream validated: entries are committed in BATCH_SIZE batches, so a
+        // delete in the first batch would survive a later truncation failure
+        // and leave the old database.bin with its plugin rows gone. Dropping
+        // the marker with the prefix makes the re-split a first migration
+        // (DB-wins), which is what a full replace means.
+        kvDelPrefix(pluginStorage.PREFIX);
         sqliteDb.exec('COMMIT');
     } catch (error) {
         try { sqliteDb.exec('ROLLBACK'); } catch (_) {}
@@ -2610,6 +3143,10 @@ const reverseProxyFunc = async (req, res, next) => {
     }
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
+    // A client-configured total timeout longer than the default idle bound
+    // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
+    const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
+    const idle = createIdleWatchdog(idleMs, timeout.signal);
     let originalResponse;
     try {
     const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
@@ -2648,7 +3185,7 @@ const reverseProxyFunc = async (req, res, next) => {
             method: req.method,
             headers: header,
             body: requestBody,
-            signal: timeout.signal
+            signal: idle.signal
         });
         // get response body as stream
         const originalBody = originalResponse.body;
@@ -2672,7 +3209,7 @@ const reverseProxyFunc = async (req, res, next) => {
         // send response status to client
         res.status(originalResponse.status);
         // send response body to client
-        await pipeline(originalResponse.body, res);
+        await pipeline(originalResponse.body, idle.transform(), res);
 
 
     }
@@ -2680,9 +3217,11 @@ const reverseProxyFunc = async (req, res, next) => {
         if (err?.name === 'AbortError') {
             if (!res.headersSent) {
                 res.status(504).send({
-                    error: timeoutMs
-                        ? `Proxy request timed out after ${timeoutMs}ms`
-                        : 'Proxy request aborted'
+                    error: idle.idle()
+                        ? `Proxy upstream sent nothing for ${idleMs}ms`
+                        : timeoutMs
+                            ? `Proxy request timed out after ${timeoutMs}ms`
+                            : 'Proxy request aborted'
                 });
             } else {
                 res.end();
@@ -2696,6 +3235,7 @@ const reverseProxyFunc = async (req, res, next) => {
         next(err);
         return;
     } finally {
+        idle.cleanup();
         timeout.cleanup();
     }
 }
@@ -2715,6 +3255,10 @@ const reverseProxyFunc_get = async (req, res, next) => {
     }
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
+    // A client-configured total timeout longer than the default idle bound
+    // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
+    const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
+    const idle = createIdleWatchdog(idleMs, timeout.signal);
     let originalResponse;
     try {
     const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
@@ -2731,7 +3275,7 @@ const reverseProxyFunc_get = async (req, res, next) => {
         originalResponse = await fetch(urlParam, {
             method: 'GET',
             headers: header,
-            signal: timeout.signal
+            signal: idle.signal
         });
         // get response body as stream
         const originalBody = originalResponse.body;
@@ -2755,15 +3299,17 @@ const reverseProxyFunc_get = async (req, res, next) => {
         // send response status to client
         res.status(originalResponse.status);
         // send response body to client
-        await pipeline(originalResponse.body, res);
+        await pipeline(originalResponse.body, idle.transform(), res);
     }
     catch (err) {
         if (err?.name === 'AbortError') {
             if (!res.headersSent) {
                 res.status(504).send({
-                    error: timeoutMs
-                        ? `Proxy request timed out after ${timeoutMs}ms`
-                        : 'Proxy request aborted'
+                    error: idle.idle()
+                        ? `Proxy upstream sent nothing for ${idleMs}ms`
+                        : timeoutMs
+                            ? `Proxy request timed out after ${timeoutMs}ms`
+                            : 'Proxy request aborted'
                 });
             } else {
                 res.end();
@@ -2773,6 +3319,7 @@ const reverseProxyFunc_get = async (req, res, next) => {
         next(err);
         return;
     } finally {
+        idle.cleanup();
         timeout.cleanup();
     }
 }
@@ -3349,7 +3896,7 @@ app.get('/api/read', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    const filePath = req.headers['file-path'];
+    const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
         console.log('no path')
         res.status(400).send({ error:'File path required' });
@@ -3374,20 +3921,21 @@ app.get('/api/read', async (req, res, next) => {
         if (value === null) {
             value = kvGet(key);
         }
-        if(value === null){
+        if (value === null) {
             res.send();
         } else {
-            // Strip chat payloads from database.bin — client gets stubs only
+            // Strip chat payloads and asset manifests from database.bin — the
+            // client gets stubs and descriptors only.
             if (key === 'database/database.bin') {
                 try {
-                    const dbObj = await decodeDatabaseWithPersistentChatIds(value, {
-                        createBackup: true,
-                    });
-                    initChatStore(dbObj);
-                    const stripped = normalizeJSON(stripChatsFromDb(dbObj));
-                    // Populate dbCache so patch endpoint uses the same data
-                    dbCache[filePath] = stripped;
-                    value = Buffer.from(encodeRisuSaveLegacy(stripped));
+                    // Cold load runs under the storage queue so it cannot
+                    // race a cold /api/patch (see loadDbCacheIfMissing). A
+                    // warm cache is served directly without queueing, so a
+                    // read can never re-activate a superseded manifest.
+                    if (!dbCache[filePath]) {
+                        await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
+                    }
+                    value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
                 } catch (e) {
                     // A bad/corrupt save can make the server-side strip pass fail
                     // before the client has a chance to run its backup fallback.
@@ -3408,6 +3956,51 @@ app.get('/api/read', async (req, res, next) => {
             res.send(value);
         }
     } catch (error) {
+        logger.error('[Read] Failed to read stored data', error);
+        next(error);
+    }
+});
+
+// Names + sizes of every plugin-storage key, no values. Backs the client's
+// synchronous keys()/length and the storage viewer. `migrated` is whether the
+// DB→kv split has ever run on this instance (marker present).
+app.get('/api/plugin-storage/index', async (req, res, next) => {
+    if(!await checkAuth(req, res)){
+        return;
+    }
+    try {
+        res.json({ entries: pluginStorage.list(), migrated: pluginStorage.isMigrated() });
+    } catch (error) {
+        next(error);
+    }
+});
+
+// Every plugin-storage value, streamed as NDJSON lines `[key, json]` straight
+// from kv so the set is never materialized as one object. Backs the V2
+// preload: the V2 API is synchronous, so every key has to be in the client
+// cache before a V2 plugin runs, and fetching N keys one GET at a time made
+// plugin loading take minutes over a remote link (v1.11.0 report).
+app.get('/api/plugin-storage/all', async (req, res, next) => {
+    if(!await checkAuth(req, res)){
+        return;
+    }
+    try {
+        res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
+        let closed = false;
+        res.once('close', () => { closed = true; });
+        for (const entry of pluginStorage.entriesRaw()) {
+            if (closed) return;
+            const ok = res.write(JSON.stringify([entry.key, entry.text]) + '\n');
+            // Wait for backpressure to clear, but stop if the client went away.
+            if (!ok) await new Promise((resolve) => {
+                const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
+                res.once('drain', done);
+                res.once('close', done);
+            });
+        }
+        res.end();
+    } catch (error) {
+        if (res.headersSent) { res.destroy(error); return; }
         next(error);
     }
 });
@@ -3427,7 +4020,7 @@ app.get('/api/remove', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    const filePath = req.headers['file-path'];
+    const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
         res.status(400).send({ error:'File path required' });
         return;
@@ -3438,33 +4031,8 @@ app.get('/api/remove', async (req, res, next) => {
     }
     try {
         const key = Buffer.from(filePath, 'hex').toString('utf-8');
-        if (key.startsWith('assets/')) {
-            const databaseBuffer = kvGet('database/database.bin');
-            if (!databaseBuffer) {
-                res.status(503).send({
-                    error: 'Asset deletion refused because the database is unavailable',
-                    code: 'ASSET_DELETE_DB_UNAVAILABLE',
-                });
-                return;
-            }
-            let databaseObject;
-            try {
-                databaseObject = await decodeRisuSave(databaseBuffer);
-            } catch (decodeError) {
-                logger.error('[Remove] Asset deletion refused because database decoding failed', decodeError);
-                res.status(503).send({
-                    error: 'Asset deletion refused because database integrity could not be verified',
-                    code: 'ASSET_DELETE_DB_INVALID',
-                });
-                return;
-            }
-            if (collectReferencedAssetKeys(databaseObject).has(key)) {
-                res.status(409).send({
-                    error: 'Asset deletion refused because the database still references it',
-                    code: 'ASSET_STILL_REFERENCED',
-                });
-                return;
-            }
+        if (key.startsWith('assets/') || key.startsWith('remotes/')) {
+            return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
         }
         if (key.startsWith('inlay/')) {
             const id = key.slice('inlay/'.length)
@@ -3476,6 +4044,12 @@ app.get('/api/remove', async (req, res, next) => {
         }
         if (key.startsWith('inlay_info/')) {
             await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+        }
+        // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
+        // would orphan them (never GC'd, never counted).
+        if (isSnapshotKey(key)) {
+            deleteSnapshot(key);
+            return res.send({ success: true });
         }
         kvDel(key);
         res.send({ success: true });
@@ -3587,7 +4161,7 @@ app.post('/api/write', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    const filePath = req.headers['file-path'];
+    const filePath = normalizeFilePathHeader(req.headers['file-path']);
     const fileContent = req.body;
     if (!filePath || !fileContent) {
         res.status(400).send({ error:'File path required' });
@@ -3604,6 +4178,13 @@ app.post('/api/write', async (req, res, next) => {
             // ETag conflict detection for database.bin
             if (key === 'database/database.bin') {
                 const ifMatch = req.headers['x-if-match'];
+                // dbEtag is null after a restart or cache invalidation until
+                // a /api/read recomputes it; a stale client's full write must
+                // not slip through that window, so derive it from the current
+                // client view when the writer sent a precondition.
+                if (ifMatch && !dbEtag && (await loadDbCacheIfMissing())) {
+                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+                }
                 if (ifMatch && dbEtag && ifMatch !== dbEtag) {
                     res.status(409).send({
                         error: 'ETag mismatch - concurrent modification detected',
@@ -3639,9 +4220,25 @@ app.post('/api/write', async (req, res, next) => {
             } else if (key === 'database/database.bin') {
                 // Client sends stubs-only DB — merge full chats from server before persisting
                 try {
+                    // eslint-disable-next-line no-var
+                    var persistedEtag;
+                    // eslint-disable-next-line no-var
+                    var persistedHashes;
+                    // eslint-disable-next-line no-var
+                    var persistedView;
                     const incomingDb = await decodeRisuSave(fileContent);
+                    const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
+                    if (archiveConflict) {
+                        logger.warn(`[Write] Rejected: ${archiveConflict}`);
+                        res.status(409).send({
+                            error: `Write rejected: ${archiveConflict}`,
+                            code: 'ARCHIVE_GUARD_REJECTED',
+                            currentEtag: dbEtag ?? undefined,
+                        });
+                        return;
+                    }
                     await ensureChatStore();
-                    const fullDb = reassembleFullDb(incomingDb);
+                    const fullDb = hydrateDatabaseForDisk(incomingDb);
 
                     // Mirror the patch-persist guard (persistDbCacheWithChats):
                     // a malformed full-write payload could carry chats with
@@ -3666,10 +4263,69 @@ app.post('/api/write', async (req, res, next) => {
                         return;
                     }
 
+                    // Same boundary for lazy asset manifests (see
+                    // findAssetManifestLossOwners). Compared against the
+                    // stripped client view; load it from disk when the cache
+                    // is cold (restart, or a writer that never called
+                    // /api/read) so only a first-ever write is unguarded.
+                    const manifestLosses = (await loadDbCacheIfMissing())
+                        ? findAssetManifestLossOwners(dbCache[DB_HEX_KEY], incomingDb)
+                        : [];
+                    if (manifestLosses.length > 0) {
+                        const sample = manifestLosses.slice(0, 3).map(l => `${l.kind}:${l.ownerId}`).join(', ');
+                        const err = new Error(
+                            `write aborted: ${manifestLosses.length} owner(s) would lose their asset manifest `
+                            + `without an inline asset list. sample=[${sample}]`
+                        );
+                        recordPersistFailure(err, '/api/write:asset-manifest-loss');
+                        logger.error(`[Write] ${err.message}`);
+                        res.status(500).json({ error: 'Write aborted: asset manifest integrity check failed' });
+                        return;
+                    }
+
+                    // A client that still ships a populated pluginCustomStorage
+                    // (older build, or one that never reloaded after the
+                    // split) is the only writer of that data — split it into
+                    // kv now, DB-wins, so the blob on disk never carries
+                    // plugin data. Without this the next cold decode would
+                    // re-migrate it over kv values written by newer clients.
+                    // A throw here rolls the kv rows back and aborts the
+                    // write below, leaving disk untouched.
+                    const pluginMigration = pluginStorage.migrateFromDb(fullDb, {
+                        createSnapshot: () => createBackupAndRotate({ force: true }),
+                    });
+                    if (pluginMigration.migrated) {
+                        // fullDb is a fresh decode, not the dbCache root — no
+                        // hash-cache aliasing concern; dbCache is dropped below.
+                        fullDb.pluginCustomStorage = {};
+                        logger.info(`[PluginStorage] Split ${pluginMigration.keys} key(s) from a full database.bin write into kv`);
+                    }
+
                     const mergedContent = Buffer.from(encodeRisuSaveLegacy(fullDb));
                     // Re-init chat store from merged result
                     initChatStore(fullDb);
                     kvSet(key, mergedContent);
+                    // ETag of what the next /api/read will serve: the
+                    // PERSISTED DB, stripped. Not the request bytes — the
+                    // split above may have emptied pluginCustomStorage, so
+                    // the client's copy and the served copy differ.
+                    persistedView = normalizeJSON(stripDatabaseForClient(fullDb, { reconcileManifests: true }));
+                    persistedEtag = computeDatabaseEtagFromObject(persistedView);
+                    // Hashes of that same view, so the client can tell at once
+                    // whether the baseline it re-seeds from its own bytes matches
+                    // what the server holds — a silent difference here is what
+                    // turns every later save into a full write.
+                    try {
+                        // keyHashes first: hash() then composes from the cached
+                        // per-key values instead of walking the view again.
+                        const diagnostics = databaseHashDiagnostics(persistedView);
+                        persistedHashes = {
+                            serverHash: databasePatchHashCache.hash(persistedView).toString(16),
+                            ...diagnostics,
+                        };
+                    } catch {
+                        persistedHashes = undefined;
+                    }
                 } catch (e) {
                     logger.error('[Write] Failed to merge chats into database.bin:', e.message);
                     // Do NOT write stubs-only to disk — that would permanently
@@ -3683,19 +4339,28 @@ app.post('/api/write', async (req, res, next) => {
 
             // Update ETag, backup, and invalidate cache after database.bin write
             if (key === 'database/database.bin') {
-                delete dbCache[DB_HEX_KEY];
+                // Keep the cache warm with the view just persisted: it is the
+                // exact object the next /api/read or /api/patch would rebuild
+                // by cold-decoding the blob (stripped + normalized, and the
+                // patch hash cache is already keyed on it above). Dropping it
+                // cost one full decode after every full write.
+                if (persistedView) {
+                    dbCache[DB_HEX_KEY] = persistedView;
+                } else {
+                    delete dbCache[DB_HEX_KEY];
+                }
                 if (saveTimers[DB_HEX_KEY]) {
                     clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
                 }
-                // ETag based on stripped version (what client sees)
-                dbEtag = computeBufferEtag(fileContent);
+                dbEtag = persistedEtag;
                 createBackupAndRotate();
             }
 
             res.send({
                 success: true,
-                etag: key === 'database/database.bin' ? dbEtag : undefined
+                etag: key === 'database/database.bin' ? dbEtag : undefined,
+                ...(key === 'database/database.bin' && persistedHashes ? persistedHashes : {}),
             });
         });
     } catch (error) {
@@ -3731,8 +4396,8 @@ app.post('/api/patch', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
-    const filePath = req.headers['file-path'];
-    const patch = req.body.patch;
+    const filePath = normalizeFilePathHeader(req.headers['file-path']);
+    let patch = req.body.patch;
     const expectedHash = req.body.expectedHash;
 
     if (!filePath || !patch || !expectedHash) {
@@ -3744,6 +4409,9 @@ app.post('/api/patch', async (req, res, next) => {
         return;
     }
 
+    // Which step of the patch flow was running when the outer catch fired —
+    // without it a bare error name (e.g. RangeError) is undiagnosable.
+    let patchStage = 'load';
     try {
         await queueStorageOperation(async () => {
             const decodedKey = Buffer.from(filePath, 'hex').toString('utf-8');
@@ -3751,19 +4419,13 @@ app.post('/api/patch', async (req, res, next) => {
             // Load database into memory if not already cached
             // For database.bin, cache holds the STRIPPED version (stubs only)
             if (!dbCache[filePath]) {
-                const fileContent = kvGet(decodedKey);
-                if (fileContent) {
-                    const decoded = decodedKey === 'database/database.bin'
-                        ? await decodeDatabaseWithPersistentChatIds(fileContent)
-                        : normalizeJSON(await decodeRisuSave(fileContent));
-                    if (decodedKey === 'database/database.bin') {
-                        initChatStore(decoded);
-                        dbCache[filePath] = normalizeJSON(stripChatsFromDb(decoded));
-                    } else {
-                        dbCache[filePath] = decoded;
-                    }
+                if (decodedKey === 'database/database.bin') {
+                    if (!(await loadDbCacheIfMissing())) dbCache[filePath] = {};
                 } else {
-                    dbCache[filePath] = {};
+                    const fileContent = kvGet(decodedKey);
+                    dbCache[filePath] = fileContent
+                        ? normalizeJSON(await decodeRisuSave(fileContent))
+                        : {};
                 }
             }
 
@@ -3800,24 +4462,124 @@ app.post('/api/patch', async (req, res, next) => {
                 return;
             }
 
-            const serverHash = calculateHash(dbCache[filePath]).toString(16);
+            // Plugin-storage ops (old clients): see partitionPluginStorageOps.
+            let pluginKvOps = [];
+            if (decodedKey === 'database/database.bin') {
+                const partition = partitionPluginStorageOps(patch);
+                if (partition.rejected.length > 0) {
+                    const sample = partition.rejected.slice(0, 5).map(v => `${v.op} ${v.path}`).join(', ');
+                    logger.warn(`[Patch] Rejected ${partition.rejected.length} plugin-storage op(s) (client must full-write): ${sample}`);
+                    let currentEtag;
+                    try {
+                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        dbEtag = currentEtag;
+                    } catch {}
+                    res.status(409).send({
+                        error: 'Patch rejected: unsupported op on pluginCustomStorage',
+                        code: 'PLUGIN_STORAGE_OPS_REJECTED',
+                        currentEtag,
+                    });
+                    return;
+                }
+                pluginKvOps = partition.kvOps;
+                patch = partition.rest;
+            }
+
+            patchStage = 'hash';
+            const serverHash = decodedKey === 'database/database.bin'
+                ? databasePatchHashCache.hash(dbCache[filePath]).toString(16)
+                : calculateHash(dbCache[filePath]).toString(16);
 
             if (expectedHash !== serverHash) {
-                console.log(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
+                logger.warn(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
                 let currentEtag = undefined;
+                // Per-key hashes let the client name the diverged root keys and
+                // characters (see RisuSavePatcher.describeHashMismatch). Only
+                // computed on this rare path; hashing cost is bounded by one
+                // full-document hash.
+                let keyHashes = undefined;
+                let characterHashes = undefined;
+                let duplicateCharIds = undefined;
                 if (decodedKey === 'database/database.bin') {
-                    currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
-                    dbEtag = currentEtag;
+                    // Encode failure must not upgrade this 409 into a 500.
+                    try {
+                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        dbEtag = currentEtag;
+                    } catch {}
+                    try {
+                        ({ keyHashes, characterHashes, duplicateCharIds } = databaseHashDiagnostics(dbCache[filePath]));
+                    } catch {
+                        keyHashes = undefined;
+                        characterHashes = undefined;
+                        duplicateCharIds = undefined;
+                    }
                 }
                 res.status(409).send({
                     error: 'Hash mismatch - data out of sync',
-                    currentEtag
+                    code: 'HASH_MISMATCH',
+                    currentEtag,
+                    serverHash,
+                    keyHashes,
+                    characterHashes,
+                    duplicateCharIds,
                 });
                 return;
             }
 
-            // Apply patch to in-memory database (clone first to prevent partial mutation on failure)
-            const snapshot = JSON.parse(JSON.stringify(dbCache[filePath]));
+            // Ordering with the plugin kv ops (old clients): the DB patch is
+            // cloned/applied/validated FIRST and the kv ops are written only
+            // after it succeeded, so a patch whose DB part fails (bad op,
+            // non-object root) leaves kv untouched. The kv writes are single
+            // rows and not transactional with dbCache; a kv failure after the
+            // DB patch landed is the remaining non-atomic window — it is
+            // logged + recorded as a persist warning and the client's next
+            // full write re-splits.
+            const applyPluginKvOps = () => {
+                if (pluginKvOps.length === 0) return;
+                patchStage = 'plugin-storage';
+                try {
+                    for (const kvOp of pluginKvOps) {
+                        if (kvOp.op === 'remove') pluginStorage.remove(kvOp.key);
+                        else pluginStorage.set(kvOp.key, kvOp.value);
+                    }
+                } catch (kvErr) {
+                    logger.error('[Patch] Plugin-storage op failed after the DB patch was applied:', kvErr);
+                    recordPersistFailure(kvErr, 'patch:plugin-storage');
+                    throw kvErr;
+                }
+            };
+
+            // Nothing to apply: the client already matches the server. Skip the
+            // clone/apply/persist work and hand back the current revision.
+            // (Also the case when every op was a plugin-storage op — the DB
+            // root is unchanged, so hash cache and etag stay valid.)
+            if (Array.isArray(patch) && patch.length === 0) {
+                applyPluginKvOps();
+                if (pluginKvOps.length > 0 && decodedKey === 'database/database.bin') {
+                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                }
+                const emptyPayload = {
+                    success: true,
+                    appliedOperations: pluginKvOps.length,
+                    etag: decodedKey === 'database/database.bin' ? dbEtag : undefined,
+                };
+                const emptyWarning = currentPersistWarning();
+                if (emptyWarning) emptyPayload.persistWarning = emptyWarning;
+                res.send(emptyPayload);
+                return;
+            }
+
+            // Apply patch to in-memory database (clone first to prevent partial
+            // mutation on failure). structuredClone instead of a JSON round-trip:
+            // stringifying the whole DB into one JS string hits V8's ~512MB
+            // string ceiling on large databases (RangeError: Invalid string
+            // length), which rejected every patch. The cache is normalized to
+            // plain JSON values at load, so the clone semantics are identical.
+            patchStage = 'clone';
+            const snapshot = decodedKey === 'database/database.bin'
+                ? clonePatchSnapshot(dbCache[filePath], patch)
+                : structuredClone(dbCache[filePath]);
+            patchStage = 'apply';
             let result;
             try {
                 result = applyPatch(snapshot, patch, true);
@@ -3826,7 +4588,69 @@ app.post('/api/patch', async (req, res, next) => {
                 delete dbCache[filePath];
                 throw patchErr;
             }
-            dbCache[filePath] = snapshot;
+            // Root-level ops (path "") replace the document instead of mutating
+            // the snapshot, so the applied result must be taken from newDocument.
+            const next = result.newDocument;
+            // A root op may hand back a primitive/null/array; that is never a
+            // valid document and must not reach the cache or disk.
+            const validRoot = next !== null && typeof next === 'object'
+                && (decodedKey !== 'database/database.bin' || !Array.isArray(next));
+            if (!validRoot) {
+                res.status(400).send({ error: 'Patch must leave the document as an object' });
+                return;
+            }
+            // Lazy asset manifest guard (partner of the chat guard above): an
+            // owner that had a descriptor must still have it or an inline
+            // array, otherwise hydrate would write it to disk without its
+            // assets. 409 so the client rebases; a full write with the same
+            // shape is stopped at /api/write.
+            if (decodedKey === 'database/database.bin') {
+                const manifestLosses = findAssetManifestLossOwners(dbCache[filePath], next);
+                if (manifestLosses.length > 0) {
+                    const sample = manifestLosses.slice(0, 5).map(l => `${l.kind}:${l.ownerId}`).join(', ');
+                    logger.warn(`[Patch] Rejected: ${manifestLosses.length} owner(s) would lose their asset manifest: ${sample}`);
+                    let currentEtag;
+                    try {
+                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        dbEtag = currentEtag;
+                    } catch {}
+                    res.status(409).send({
+                        error: 'Patch rejected: owner would lose its asset manifest without an inline asset list',
+                        code: 'ASSET_MANIFEST_GUARD_REJECTED',
+                        assetManifestGuardRejected: true,
+                        currentEtag,
+                    });
+                    return;
+                }
+            }
+            // Deactivated-character guard: a chaId lives either in `characters`
+            // or in `nodeOnlyArchivedCharacters`, never both; and a character
+            // that returns from the archive must have had its chats registered
+            // by /activate in this process, otherwise persist would write
+            // bodiless `_stub` chats. 409 so the client re-activates/rebases.
+            if (decodedKey === 'database/database.bin') {
+                const archiveConflict = findArchiveConflicts(dbCache[filePath], next, patch);
+                if (archiveConflict) {
+                    logger.warn(`[Patch] Rejected: ${archiveConflict}`);
+                    let currentEtag;
+                    try {
+                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        dbEtag = currentEtag;
+                    } catch {}
+                    res.status(409).send({
+                        error: `Patch rejected: ${archiveConflict}`,
+                        code: 'ARCHIVE_GUARD_REJECTED',
+                        currentEtag,
+                    });
+                    return;
+                }
+            }
+            if (decodedKey === 'database/database.bin') {
+                databasePatchHashCache.update(dbCache[filePath], next, patch);
+            }
+            dbCache[filePath] = next;
+            // DB patch is in; now the kv half (see ordering note above).
+            applyPluginKvOps();
 
             // Schedule save to KV (debounced) — merge full chats back for database.bin
             if (saveTimers[filePath]) {
@@ -3866,13 +4690,14 @@ app.post('/api/patch', async (req, res, next) => {
             }, SAVE_INTERVAL);
 
             // Update ETag after successful patch (based on stripped version)
+            patchStage = 'etag';
             if (decodedKey === 'database/database.bin') {
                 dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
             }
 
             const responsePayload = {
                 success: true,
-                appliedOperations: result.length,
+                appliedOperations: result.length + pluginKvOps.length,
                 etag: decodedKey === 'database/database.bin' ? dbEtag : undefined,
             };
             const persistWarning = currentPersistWarning();
@@ -3882,10 +4707,141 @@ app.post('/api/patch', async (req, res, next) => {
             res.send(responsePayload);
         });
     } catch (error) {
-        logger.error(`[Patch] Error applying patch to ${filePath}:`, error.name);
+        const decodedKeyForLog = isHex(filePath) ? Buffer.from(filePath, 'hex').toString('utf-8') : filePath;
+        logger.error(
+            `[Patch] Error applying patch to ${decodedKeyForLog} (stage=${patchStage}, ops=${Array.isArray(patch) ? patch.length : '?'}): `
+            + `${error?.name}: ${error?.message}`,
+            error?.stack
+        );
         res.status(500).send({
             error: 'Patch application failed: ' + (error && error.message ? error.message : error)
         });
+    }
+});
+
+// ─── Asset manifest endpoints ─────────────────────────────────────────────────
+// Large module/character asset-reference arrays live here instead of in the
+// browser's reactive database. Binary assets remain untouched in assets/*.
+app.get('/api/asset-manifests/stats', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        res.json({
+            ...assetManifestStore.stats(),
+            migration: assetManifestStore.listMigrationState(),
+            runtime: dbCache[DB_HEX_KEY] ? assetManifestSummary(dbCache[DB_HEX_KEY]) : null,
+        });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const descriptor = assetManifestStore.getLiveDescriptor(req.params.kind, req.params.ownerId);
+        if (!descriptor) return res.status(404).json({ error: 'Asset manifest owner not found' });
+        res.json({ ...descriptor, ownerKind: req.params.kind, ownerId: req.params.ownerId });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/asset-manifests/:manifestId', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const page = assetManifestStore.getPage(req.params.manifestId, {
+            offset: req.query.offset,
+            limit: req.query.limit,
+            search: req.query.search,
+        });
+        if (!page) return res.status(404).set('Cache-Control', 'no-store').json({ error: 'Asset manifest not found' });
+        // Manifest ids are content-addressed, so a page for a given id and
+        // query never changes: let the browser keep it across reloads. The
+        // client's in-memory manifest cache is cold on every page load, and
+        // re-downloading every page over a remote link is what made chat
+        // entry slow. The page JSON shape is part of the manifest format —
+        // bump MANIFEST_FORMAT_VERSION (the client sends it as `v`) when
+        // changing it, so stale cached pages are never read by newer code.
+        // `private`: the route is auth-gated, so only the browser may keep it.
+        res.set('Cache-Control', 'private, max-age=31536000, immutable');
+        res.json(page);
+    } catch (error) { next(error); }
+});
+
+app.post('/api/asset-manifests/resolve', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const owners = Array.isArray(req.body?.owners) ? req.body.owners : [];
+        const names = Array.isArray(req.body?.names) ? req.body.names : [];
+        if (owners.length > 200 || names.length > 1000) {
+            return res.status(413).json({ error: 'Too many asset manifest owners or names' });
+        }
+        const fuzzy = new Set();
+        const resolved = assetManifestStore.resolveNames(owners, names, {
+            maxDistance: req.body?.maxDistance,
+            fuzzyNamesOut: fuzzy,
+        });
+        res.json({ resolved, fuzzy: [...fuzzy] });
+    } catch (error) { next(error); }
+});
+
+app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const descriptor = await queueStorageOperation(async () => {
+            const currentDb = await ensureDatabaseCache();
+            // Validate that the owner exists in the canonical cache before the
+            // SQLite live pointer advances. This keeps a malformed request from
+            // creating a manifest revision the database cannot reference.
+            const location = locateAssetManifestOwner(currentDb, req.params.kind, req.params.ownerId);
+            if (!location || location.index < 0) {
+                const error = new Error(`Asset manifest owner not found: ${req.params.kind}/${req.params.ownerId}`);
+                error.code = 'MANIFEST_VALIDATION';
+                throw error;
+            }
+            const nextDescriptor = assetManifestStore.applyOperations(
+                req.params.kind,
+                req.params.ownerId,
+                req.body?.expectedManifestId,
+                req.body?.operations,
+            );
+            const enriched = {
+                ...nextDescriptor,
+                ownerKind: req.params.kind,
+                ownerId: req.params.ownerId,
+            };
+            const { nextDatabase, collectionKey } = replaceCachedAssetManifestDescriptor(
+                currentDb,
+                req.params.kind,
+                req.params.ownerId,
+                enriched,
+            );
+            databasePatchHashCache.update(currentDb, nextDatabase, [{
+                op: 'replace',
+                path: `/${collectionKey}`,
+                value: nextDatabase[collectionKey],
+            }]);
+            dbCache[DB_HEX_KEY] = nextDatabase;
+            // The client view changed, so a full write carrying the
+            // pre-edit etag must conflict instead of reconciling its stale
+            // inline asset list over this manifest revision.
+            dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(nextDatabase)));
+            scheduleDatabasePersist('asset-manifest');
+            return enriched;
+        });
+        res.json({ ...descriptor, ownerKind: req.params.kind, ownerId: req.params.ownerId });
+    } catch (error) {
+        if (error?.code === 'MANIFEST_CONFLICT') {
+            return res.status(409).json({
+                error: error.message,
+                current: error.current ? {
+                    ...error.current,
+                    ownerKind: req.params.kind,
+                    ownerId: req.params.ownerId,
+                } : null,
+            });
+        }
+        if (error?.code === 'MANIFEST_VALIDATION') {
+            return res.status(400).json({ error: error.message });
+        }
+        next(error);
     }
 });
 
@@ -4004,6 +4960,7 @@ function stripToSettingsOnly(dbObj) {
         ...dbObj,
         characters: [],
         characterOrder: [],
+        nodeOnlyArchivedCharacters: [],
     };
 }
 
@@ -4061,6 +5018,51 @@ async function buildSettingsOnlyPlan({ includeModuleAssets = true } = {}) {
     };
 }
 
+/**
+ * database.risudat bytes for a full export: the live blob with
+ * pluginCustomStorage re-embedded from plugin-storage/ kv so the .bin decodes
+ * to a complete DB in upstream RisuAI and in older NodeOnly builds.
+ *
+ * The blob is one msgpack document (encodeRisuSaveLegacy), not block-based,
+ * so there is no "replace one block" path: this decodes and re-encodes the
+ * whole DB and materializes every plugin value. Memory cost is roughly the
+ * decoded DB plus plugin storage twice (object + encoded buffer). Skipped
+ * entirely when kv holds no plugin keys, which keeps the raw-blob fast path
+ * for everyone else. Blob values win over kv on overlap — same rule as the
+ * migration, since a still-populated blob means a newer write.
+ */
+async function buildFullExportDbValue() {
+    const raw = kvGet('database/database.bin');
+    if (!raw) return null;
+    const hasPluginRows = pluginStorage.list().length > 0;
+    // Stubs count too: a database that still points at rows which are gone
+    // must fail the export below instead of shipping the raw stub list
+    // (which importers would silently drop).
+    const hasArchive = kvList(ARCHIVE_META_PREFIX).length > 0 || kvList(ARCHIVE_PREFIX).length > 0
+        || (dbCache[DB_HEX_KEY] ? archivedStubsOf(dbCache[DB_HEX_KEY]).length > 0 : false);
+    if (!hasPluginRows && !hasArchive) return raw;
+    const dbObj = await decodeRisuSave(raw);
+    if (hasPluginRows) {
+        const fromDb = dbObj.pluginCustomStorage;
+        const merged = pluginStorage.readAll();
+        if (fromDb && typeof fromDb === 'object') {
+            for (const key of Object.keys(fromDb)) {
+                Object.defineProperty(merged, key, {
+                    value: Object.getOwnPropertyDescriptor(fromDb, key).value,
+                    enumerable: true, writable: true, configurable: true,
+                });
+            }
+        }
+        dbObj.pluginCustomStorage = merged;
+    }
+    // Deactivated characters travel inline: a .bin must be a complete legacy
+    // database for upstream RisuAI and older PocketRisu builds, which know
+    // nothing about the archive. Throws when a payload is missing rather than
+    // shipping a backup that would import as a lost character.
+    await inlineArchivedCharacters(dbObj);
+    return Buffer.from(encodeRisuSaveLegacy(dbObj));
+}
+
 // Size breakdown for the settings-only confirm dialog. Kept separate from
 // /api/db/stats because it has to decode and re-encode the DB, which that
 // dashboard poll should not pay for on every load.
@@ -4111,6 +5113,11 @@ app.get('/api/backup/export', async (req, res, next) => {
             settingsDbValue = plan.dbValue;
             settingsAssetNames = plan.keepNames;
         }
+        // Full export ships plugin storage inside database.risudat (see
+        // buildFullExportDbValue) — never as plugin-storage/ kv entries, which
+        // would duplicate it. Settings-only keeps the trimmed blob's empty
+        // field: plugin data is chat-scoped and does not travel with settings.
+        const exportDbValue = settingsOnly ? settingsDbValue : await buildFullExportDbValue();
 
         // Inlay images only ever attach to chat messages, so a settings-only
         // export skips those namespaces for the same reason upstream does.
@@ -4169,7 +5176,7 @@ app.get('/api/backup/export', async (req, res, next) => {
             ...inlayEntries,
             ...sidecarEntries.filter(Boolean),
         ].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-        const dbSize = settingsOnly ? settingsDbValue.length : kvSize('database/database.bin');
+        const dbSize = exportDbValue ? exportDbValue.length : 0;
         const totalBytes = namespacedEntries.reduce((sum, entry) => {
             return sum + 8 + Buffer.byteLength(entry.backupName, 'utf-8') + entry.size;
         }, 0) + (dbSize ? 8 + Buffer.byteLength('database.risudat', 'utf-8') + dbSize : 0);
@@ -4218,7 +5225,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         }
 
         if (!closed && dbSize) {
-            const dbValue = settingsOnly ? settingsDbValue : kvGet('database/database.bin');
+            const dbValue = exportDbValue;
             if (dbValue) {
                 const ok = res.write(encodeBackupEntry('database.risudat', dbValue));
                 if (!ok) {
@@ -4345,7 +5352,7 @@ app.post('/api/backup/import', async (req, res, next) => {
     } catch (error) {
         if (wantsNdjson && res.headersSent) {
             try {
-                res.write(JSON.stringify({ type: 'error', message: error?.message || 'backup import failed' }) + '\n');
+                res.write(JSON.stringify({ type: 'error', message: error?.message || 'backup import failed', code: error?.code }) + '\n');
                 res.end();
             } catch (_) {}
         } else {
@@ -4453,7 +5460,9 @@ app.post('/api/backup/server/save', async (req, res, next) => {
                         }
                     }
                     if (closed) throw new Error('Client disconnected during backup save');
-                    const dbValue = kvGet('database/database.bin');
+                    // Same reassembly as /api/backup/export — plugin storage
+                    // rides inside database.risudat, not as kv entries.
+                    const dbValue = await buildFullExportDbValue();
                     if (dbValue) {
                         const ok = writeStream.write(encodeBackupEntry('database.risudat', dbValue));
                         if (!ok) await new Promise(r => writeStream.once('drain', r));
@@ -4470,7 +5479,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
 
             const stat = await fs.stat(finalPath);
             console.log(`[Server Backup] Saved: ${filename} (${(stat.size / 1024 / 1024).toFixed(1)} MB)`);
-            res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size }) + '\n');
+            res.write(JSON.stringify({ type: 'done', ok: true, filename, size: stat.size, dir: backupsDir }) + '\n');
             res.end();
         } catch (innerError) {
             // Clean up incomplete temp file
@@ -4860,7 +5869,7 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                         const raw = kvGet('database/database.bin');
                         if (raw) {
                             const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                            const fullDb = reassembleFullDb(stripChatsFromDb(dbObj));
+                            const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
                             const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
                             try {
                                 kvSet('database/database.bin', encoded);
@@ -4939,6 +5948,15 @@ function clearExistingData() {
     // (importBackupFromSource) already clears these; the save-folder path did not,
     // leaving orphans that no dashboard or Optimize pass ever reclaims.
     kvDelPrefix('coldstorage/');
+    // archive/ and archive-meta/ rows are deliberately NOT wiped: the imported
+    // database is inlined and references none of them, and the pre-import
+    // snapshot may still. They become orphan rows for the dashboard purge.
+    // Plugin storage is a full replace too: the incoming save folder either
+    // carries its own plugin-storage/ rows (INSERT OR REPLACE lands them
+    // after this delete, inside the same transaction) or has the data inside
+    // its database.bin, which the next cold decode re-splits. Runs inside the
+    // importer's transaction, so a failed import rolls this back with the DB.
+    kvDelPrefix(pluginStorage.PREFIX);
     // Clear remote-block migration marker — newly imported database.bin may
     // contain REMOTE blocks (it usually does, since save-folder imports
     // preserve upstream's split-character format) and we want the migration
@@ -5165,15 +6183,620 @@ app.post('/api/migrate/save-folder/cleanup/execute', async (req, res, next) => {
     }
 });
 
+// ── Character archive (user-facing: deactivate / activate) ─────────────────
+// A deactivated character leaves `characters` for the small stub list
+// `nodeOnlyArchivedCharacters`. Its full body — chats inline, asset arrays
+// inline (manifest hydrated) — lives in kv `archive/<chaId>/<archivedAt>`
+// (chunk-routed, see db.cjs) with a sidecar index
+// `archive-meta/<chaId>/<archivedAt>` holding the asset references for the
+// orphan sweep and sizes for the dashboard.
+//
+// Invariants:
+// - Pointers never leave the server: every .bin export re-inlines archived
+//   characters (inlineArchivedCharacters), so upstream RisuAI and older
+//   PocketRisu builds only ever see a complete legacy database.
+// - Rows are immutable and never deleted automatically. Each deactivation
+//   writes a new `<archivedAt>` row and the stub names its own row, so a
+//   restored database.bin snapshot resolves to the exact body it was taken
+//   with — never to a newer deactivation, never to nothing. Rows no longer
+//   referenced by the live database are "orphan" and reclaimed only by the
+//   dashboard's explicit purge (same policy as assets/*). Backup import does
+//   not touch them either: the imported database is inlined and references
+//   no rows, and the pre-import snapshot may still.
+// - The endpoints below only write/read rows. Moving the character between
+//   `characters` and the stub list is done by the client through the normal
+//   /api/patch path, so dbCache, hashes and etag stay in one flow.
+const ARCHIVE_PREFIX = 'archive/';
+const ARCHIVE_META_PREFIX = 'archive-meta/';
+const ARCHIVE_FORMAT_VERSION = 1;
+
+function isArchivableChaId(chaId) {
+    return typeof chaId === 'string' && chaId.length > 0 && chaId.length <= 256
+        && !chaId.includes('/') && chaId !== '§temp' && chaId !== '§playground';
+}
+function isValidArchivedAt(v) {
+    return Number.isInteger(v) && v > 0;
+}
+function archiveRowId(chaId, archivedAt) { return `${chaId}/${archivedAt}`; }
+function archiveKey(chaId, archivedAt) { return ARCHIVE_PREFIX + archiveRowId(chaId, archivedAt); }
+function archiveMetaKey(chaId, archivedAt) { return ARCHIVE_META_PREFIX + archiveRowId(chaId, archivedAt); }
+
+// `<prefix><chaId>/<archivedAt>` → { chaId, archivedAt } or null.
+function parseArchiveRowKey(key, prefix) {
+    if (typeof key !== 'string' || !key.startsWith(prefix)) return null;
+    const rowId = key.slice(prefix.length);
+    const slash = rowId.lastIndexOf('/');
+    if (slash <= 0) return null;
+    const chaId = rowId.slice(0, slash);
+    const archivedAt = Number(rowId.slice(slash + 1));
+    if (!isArchivableChaId(chaId) || !isValidArchivedAt(archivedAt)) return null;
+    return { chaId, archivedAt, rowId };
+}
+
+function archivedStubsOf(dbObj) {
+    const list = dbObj?.nodeOnlyArchivedCharacters;
+    return Array.isArray(list)
+        ? list.filter((s) => s && typeof s.chaId === 'string' && isValidArchivedAt(s.archivedAt))
+        : [];
+}
+
+function hasArchivePayload(chaId, archivedAt) {
+    return (kvSize(archiveKey(chaId, archivedAt)) || 0) > 0;
+}
+function listArchivePayloadKeysFor(chaId) {
+    return kvList(ARCHIVE_PREFIX + chaId + '/');
+}
+function hasAnyArchivePayload(chaId) {
+    return listArchivePayloadKeysFor(chaId).length > 0;
+}
+
+// Parsed archive-meta row, or null when absent. Throws on a malformed row.
+function readArchiveMeta(chaId, archivedAt) {
+    const raw = kvGet(archiveMetaKey(chaId, archivedAt));
+    if (!raw) return null;
+    const meta = JSON.parse(Buffer.from(raw).toString('utf-8'));
+    if (!meta || typeof meta !== 'object' || meta.chaId !== chaId || meta.archivedAt !== archivedAt || !Array.isArray(meta.assetRefs)) {
+        throw new Error(`archive index malformed: ${archiveRowId(chaId, archivedAt)}`);
+    }
+    return meta;
+}
+
+function listArchiveMetas() {
+    const out = [];
+    for (const key of kvList(ARCHIVE_META_PREFIX)) {
+        const parsed = parseArchiveRowKey(key, ARCHIVE_META_PREFIX);
+        if (!parsed) throw new Error(`archive index key malformed: ${key}`);
+        const meta = readArchiveMeta(parsed.chaId, parsed.archivedAt);
+        if (meta) out.push(meta);
+    }
+    return out;
+}
+
+// Decoded payload row, or null when absent. Throws when the row exists but is
+// not a payload for this character/version.
+async function decodeArchivePayload(chaId, archivedAt) {
+    const raw = kvGet(archiveKey(chaId, archivedAt));
+    if (!raw) return null;
+    const payload = normalizeJSON(await decodeRisuSave(raw));
+    const character = payload?.character;
+    if (!character || typeof character !== 'object' || character.chaId !== chaId
+        || payload.archivedAt !== archivedAt || !Array.isArray(character.chats)) {
+        throw new Error(`archive payload malformed: ${archiveRowId(chaId, archivedAt)}`);
+    }
+    return { payload, bytes: raw.length };
+}
+
+function buildArchivedCharacterStub(character, { archivedAt, bytes }) {
+    const chats = Array.isArray(character.chats) ? character.chats : [];
+    const stub = {
+        chaId: character.chaId,
+        name: typeof character.name === 'string' ? character.name : '',
+        image: typeof character.image === 'string' ? character.image : '',
+        tags: Array.isArray(character.tags) ? character.tags.filter((t) => typeof t === 'string') : [],
+        lastInteraction: typeof character.lastInteraction === 'number' ? character.lastInteraction : 0,
+        archivedAt,
+        bytes,
+        chatCount: chats.length,
+        chatIds: chats.map((c) => c?.id).filter((id) => typeof id === 'string'),
+    };
+    if (typeof character.nickname === 'string') stub.nickname = character.nickname;
+    if (typeof character.creation_date === 'number') stub.creation_date = character.creation_date;
+    return stub;
+}
+
+function referencedArchiveRowIds(dbObj) {
+    return new Set(archivedStubsOf(dbObj).map((s) => archiveRowId(s.chaId, s.archivedAt)));
+}
+
+// Asset references of every archive row, added to `uncleanable`. Mirrors
+// addLiveManifestRefs: an unreadable index row throws, and a stub the
+// database still points at whose payload or index is gone throws too — a
+// partial view must never turn into a purge. Orphan rows (no stub) still
+// count: they are kept until explicitly purged, so their assets are kept.
+function addArchivedCharacterRefs(uncleanable, dbObj) {
+    const referenced = referencedArchiveRowIds(dbObj);
+    const indexed = new Set();
+    for (const meta of listArchiveMetas()) {
+        const rowId = archiveRowId(meta.chaId, meta.archivedAt);
+        indexed.add(rowId);
+        if (referenced.has(rowId) && !hasArchivePayload(meta.chaId, meta.archivedAt)) {
+            throw new Error(`deactivated character payload missing: ${meta.name || rowId}`);
+        }
+        for (const ref of meta.assetRefs) {
+            const bn = statsBasename(ref);
+            if (bn) uncleanable.add(bn);
+        }
+    }
+    for (const rowId of referenced) {
+        if (!indexed.has(rowId)) throw new Error(`deactivated character index missing: ${rowId}`);
+    }
+}
+
+// Archive rows the live database no longer points at (re-activated, deleted,
+// or replaced by a backup import). Sizes are logical (chunk-aware).
+function listOrphanArchiveRows(dbObj) {
+    const referenced = referencedArchiveRowIds(dbObj);
+    const payloads = [];
+    const metas = [];
+    let bytes = 0;
+    for (const key of kvList(ARCHIVE_PREFIX)) {
+        const parsed = parseArchiveRowKey(key, ARCHIVE_PREFIX);
+        if (parsed && referenced.has(parsed.rowId)) continue;
+        const size = kvSize(key) || 0;
+        payloads.push({ key, size });
+        bytes += size;
+    }
+    for (const key of kvList(ARCHIVE_META_PREFIX)) {
+        const parsed = parseArchiveRowKey(key, ARCHIVE_META_PREFIX);
+        if (parsed && referenced.has(parsed.rowId)) continue;
+        metas.push(key);
+    }
+    return { payloads, metas, bytes };
+}
+
+function purgeOrphanArchiveRows(dbObj) {
+    const orphan = listOrphanArchiveRows(dbObj);
+    sqliteDb.transaction(() => {
+        // kvDel routes through the chunk store so chunked payloads drop their
+        // manifests too; the index rows are plain kv.
+        for (const it of orphan.payloads) kvDel(it.key);
+        for (const key of orphan.metas) kvDel(key);
+    })();
+    return { deleted: orphan.payloads.length, metas: orphan.metas.length, bytes: orphan.bytes };
+}
+
+// Full legacy-shaped character for one dbCache entry: chats merged from
+// fullChatStore, asset arrays hydrated from the manifest store. Refuses when
+// any chat body is unavailable — archiving a stub would lose the chat.
+async function hydrateCharacterForArchive(character) {
+    await ensureChatStore();
+    const full = hydrateDatabaseForDisk({ characters: [character] }).characters[0];
+    const bodiless = (full.chats || []).filter((c) => c && (c._stub === true || !Array.isArray(c.message)));
+    if (bodiless.length > 0) {
+        const err = new Error(`${bodiless.length} chat(s) of "${character.name}" have no body on the server; save them first`);
+        err.code = 'ARCHIVE_CHATS_UNAVAILABLE';
+        throw err;
+    }
+    return normalizeJSON(full);
+}
+
+// Re-inline deactivated characters into a decoded database (export path).
+// Mutates and returns dbObj. Throws when any referenced row is missing.
+async function inlineArchivedCharacters(dbObj) {
+    const stubs = archivedStubsOf(dbObj);
+    if (stubs.length > 0) {
+        if (!Array.isArray(dbObj.characters)) dbObj.characters = [];
+        const present = new Set(dbObj.characters.map((c) => c?.chaId).filter(Boolean));
+        const missing = [];
+        for (const stub of stubs) {
+            if (present.has(stub.chaId)) continue;
+            let decoded = null;
+            try { decoded = await decodeArchivePayload(stub.chaId, stub.archivedAt); } catch { decoded = null; }
+            if (!decoded) {
+                missing.push(stub.name || stub.chaId);
+                continue;
+            }
+            const inlined = decoded.payload.character;
+            // A trashed stub travels as upstream's trash marker so any importer
+            // (upstream RisuAI, older PocketRisu) files it under its own trash.
+            if (isValidArchivedAt(stub.trashedAt)) inlined.trashTime = stub.trashedAt;
+            else delete inlined.trashTime;
+            dbObj.characters.push(inlined);
+            present.add(stub.chaId);
+        }
+        if (missing.length > 0) {
+            const err = new Error(`Deactivated character data missing: ${missing.join(', ')}`);
+            err.code = 'ARCHIVE_PAYLOAD_MISSING';
+            throw err;
+        }
+    }
+    if ('nodeOnlyArchivedCharacters' in dbObj) delete dbObj.nodeOnlyArchivedCharacters;
+    return dbObj;
+}
+
+function patchTouchesCharacterLists(patch) {
+    if (!Array.isArray(patch)) return true;
+    return patch.some((op) => typeof op?.path === 'string'
+        && (op.path === '' || op.path.startsWith('/characters') || op.path.startsWith('/nodeOnlyArchivedCharacters')));
+}
+
+// Returns a human-readable conflict, or null. `prev` may be undefined (cold
+// write). `patch` null means "assume the lists were touched".
+function findArchiveConflicts(prev, next, patch) {
+    if (!next || typeof next !== 'object') return null;
+    if (!patchTouchesCharacterLists(patch)) return null;
+    const archived = new Set(archivedStubsOf(next).map((s) => s.chaId));
+    const nextChars = Array.isArray(next.characters) ? next.characters : [];
+    if (archived.size > 0) {
+        for (const c of nextChars) {
+            if (c?.chaId && archived.has(c.chaId)) return `character ${c.chaId} is both active and deactivated`;
+        }
+    }
+    const prevIds = new Set((Array.isArray(prev?.characters) ? prev.characters : []).map((c) => c?.chaId).filter(Boolean));
+    for (const c of nextChars) {
+        if (!c?.chaId || prevIds.has(c.chaId)) continue;
+        if (!hasAnyArchivePayload(c.chaId)) continue;
+        const hasStubChat = Array.isArray(c.chats) && c.chats.some((ch) => ch && ch._stub === true);
+        if (hasStubChat && !(fullChatStore && fullChatStore.has(c.chaId))) {
+            return `character ${c.chaId} returned from the archive without activation`;
+        }
+    }
+    return null;
+}
+
+// Characters in a reassembled (disk-shaped) database that still carry `_stub`
+// chats AND have an archive row — the activation-without-chats case.
+function findUnmergedArchivedChats(fullDb) {
+    const out = [];
+    for (const c of Array.isArray(fullDb?.characters) ? fullDb.characters : []) {
+        if (!c?.chaId || !Array.isArray(c.chats)) continue;
+        if (!c.chats.some((ch) => ch && ch._stub === true)) continue;
+        if (hasAnyArchivePayload(c.chaId)) out.push(c.chaId);
+    }
+    return out;
+}
+
+function jsonLength(value) {
+    try { return JSON.stringify(value).length; } catch { return 0; }
+}
+
+// `{{inlay::id}}` / `{{inlayed::id}}` / `{{inlayeddata::id}}` references in
+// chat messages. Mirrors INLAY_REF_REGEX in src/ts/process/files/inlays.ts.
+const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
+
+function addInlayRefCounts(refCounts, chats) {
+    let messages = 0;
+    for (const chat of Array.isArray(chats) ? chats : []) {
+        if (!Array.isArray(chat?.message)) continue;
+        for (const msg of chat.message) {
+            if (typeof msg?.data !== 'string') continue;
+            messages++;
+            INLAY_REF_RE.lastIndex = 0;
+            let m;
+            while ((m = INLAY_REF_RE.exec(msg.data)) !== null) {
+                refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
+            }
+        }
+    }
+    return messages;
+}
+
+// Which inlay images are still referenced by a chat message. The client
+// cannot answer this itself: lazy-loaded chats are placeholders with no
+// messages in the browser, and deactivated characters' chats live only in
+// their archive rows (their counts come from archive-meta, orphan rows
+// included — kept rows keep their images). Fails closed: an unreadable index
+// makes the whole request fail rather than under-count.
+app.get('/api/inlays/references', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const result = await queueStorageOperation(async () => {
+            await ensureChatStore();
+            // Null-prototype map: an id such as "constructor" must still count.
+            const refCounts = Object.create(null);
+            let totalMessages = 0;
+            let chats = 0;
+            for (const charChats of fullChatStore.values()) {
+                const list = Array.from(charChats.values());
+                chats += list.length;
+                totalMessages += addInlayRefCounts(refCounts, list);
+            }
+            let archived = 0;
+            for (const meta of listArchiveMetas()) {
+                archived++;
+                const refs = meta.inlayRefs;
+                // Fail closed: an index row without inlay counts cannot vouch
+                // for its chats, and skipping it would under-count.
+                if (!refs || typeof refs !== 'object') {
+                    throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+                }
+                for (const [id, count] of Object.entries(refs)) {
+                    if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
+                }
+            }
+            return { scannedAt: Date.now(), totalMessages, refCounts, sources: { chats, archived } };
+        });
+        res.json(result);
+    } catch (err) {
+        logger.warn(`[Inlay] reference scan failed: ${err?.message || err}`);
+        res.status(500).json({ error: `Inlay reference scan failed: ${err?.message || err}` });
+    }
+});
+
+app.post('/api/characters/:chaId/archive', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    const chaId = req.params.chaId;
+    if (!isArchivableChaId(chaId)) {
+        return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
+    }
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) {
+                return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
+            }
+            const db = dbCache[DB_HEX_KEY];
+            const character = (Array.isArray(db.characters) ? db.characters : []).find((c) => c?.chaId === chaId);
+            if (!character) {
+                return res.status(404).json({ error: 'Character not found', code: 'ARCHIVE_CHARACTER_NOT_FOUND' });
+            }
+            if (archivedStubsOf(db).some((s) => s.chaId === chaId)) {
+                return res.status(409).json({ error: 'Character is already deactivated', code: 'ARCHIVE_ALREADY' });
+            }
+            let full;
+            try {
+                full = await hydrateCharacterForArchive(character);
+            } catch (err) {
+                if (err?.code === 'ARCHIVE_CHATS_UNAVAILABLE') {
+                    return res.status(409).json({ error: err.message, code: err.code });
+                }
+                throw err;
+            }
+            // The trash marker lives on the stub (`trashedAt`), never in the row:
+            // a legacy-trashed character migrating into the archive must come
+            // back clean when activated.
+            delete full.trashTime;
+            // New row per deactivation; never overwrite an existing version.
+            let archivedAt = Date.now();
+            while (kvSize(archiveKey(chaId, archivedAt)) || kvGet(archiveMetaKey(chaId, archivedAt))) archivedAt++;
+            const payload = { v: ARCHIVE_FORMAT_VERSION, chaId, archivedAt, character: full };
+            const encoded = Buffer.from(encodeRisuSaveLegacy(payload));
+            kvSet(archiveKey(chaId, archivedAt), encoded);
+            // Read back before anything depends on it: the next step (the client
+            // dropping the character from `characters`) is only safe if this
+            // row decodes to exactly what we hydrated.
+            try {
+                const verified = await decodeArchivePayload(chaId, archivedAt);
+                if (!verified || calculateHash(verified.payload.character) !== calculateHash(full)) {
+                    throw new Error('read-back does not match');
+                }
+            } catch (err) {
+                kvDel(archiveKey(chaId, archivedAt));
+                logger.error(`[Archive] verification failed for ${chaId}:`, err?.message || err);
+                return res.status(500).json({ error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' });
+            }
+            const { chats: fullChats, ...card } = full;
+            const meta = {
+                v: ARCHIVE_FORMAT_VERSION,
+                chaId,
+                archivedAt,
+                name: typeof full.name === 'string' ? full.name : '',
+                image: typeof full.image === 'string' ? full.image : '',
+                bytes: encoded.length,
+                chatCount: Array.isArray(fullChats) ? fullChats.length : 0,
+                chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
+                cardBytes: jsonLength(card),
+                chatBytes: jsonLength(fullChats),
+                // Same walker as the live sweep, so the two can never disagree
+                // about which fields hold asset references.
+                assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
+                // Inlay references of the archived chats, for /api/inlays/references.
+                inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
+            };
+            kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
+            logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
+            res.json({ ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) });
+        });
+    } catch (err) { next(err); }
+});
+
+app.post('/api/characters/:chaId/activate', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    const chaId = req.params.chaId;
+    if (!isArchivableChaId(chaId)) {
+        return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
+    }
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) {
+                return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
+            }
+            const db = dbCache[DB_HEX_KEY];
+            if ((Array.isArray(db.characters) ? db.characters : []).some((c) => c?.chaId === chaId)) {
+                return res.status(409).json({ error: 'Character is already active', code: 'ARCHIVE_ALREADY_ACTIVE' });
+            }
+            // Which version: the client's stub (its view of the database) or,
+            // failing that, the stub in our own view.
+            const requested = req.body && typeof req.body === 'object' ? req.body.archivedAt : undefined;
+            const stub = archivedStubsOf(db).find((s) => s.chaId === chaId);
+            const archivedAt = isValidArchivedAt(requested) ? requested : stub?.archivedAt;
+            if (!isValidArchivedAt(archivedAt)) {
+                return res.status(404).json({ error: 'Character is not deactivated', code: 'ARCHIVE_PAYLOAD_MISSING' });
+            }
+            let decoded;
+            try {
+                decoded = await decodeArchivePayload(chaId, archivedAt);
+            } catch (err) {
+                logger.error(`[Archive] payload unreadable for ${chaId}@${archivedAt}:`, err?.message || err);
+                return res.status(400).json({ error: err?.message || 'Archive payload unreadable', code: 'ARCHIVE_PAYLOAD_INVALID' });
+            }
+            if (!decoded) {
+                return res.status(404).json({ error: 'Deactivated character data is missing', code: 'ARCHIVE_PAYLOAD_MISSING' });
+            }
+            const full = decoded.payload.character;
+            assignMissingChatIds({ characters: [full] });
+            await ensureChatStore();
+            const charChats = new Map();
+            for (const chat of full.chats) {
+                if (!chat || chat._stub === true || !Array.isArray(chat.message)) continue;
+                charChats.set(chat.id, chat);
+            }
+            fullChatStore.set(chaId, charChats);
+            // Client view: chats as stubs, asset array as a manifest descriptor.
+            // `reconcile` reuses the live manifest when the content is unchanged.
+            const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
+            logger.info(`[Archive] activated ${chaId}@${archivedAt} (${charChats.size} chats registered); row retained`);
+            res.json({ ok: true, character: normalizeJSON(clientView) });
+        });
+    } catch (err) { next(err); }
+});
+
+// Every deactivated character as a full legacy-shaped object — for the
+// client-assembled partial backup, which must carry them like the server
+// export does. Missing rows fail the whole request (same rule as export).
+app.get('/api/characters/archived/inline', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const result = await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) return { characters: [] };
+            const shell = { characters: [], nodeOnlyArchivedCharacters: archivedStubsOf(dbCache[DB_HEX_KEY]) };
+            await inlineArchivedCharacters(shell);
+            return { characters: shell.characters };
+        });
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.send(Buffer.from(encodeRisuSaveLegacy(result)));
+    } catch (err) {
+        if (err?.code === 'ARCHIVE_PAYLOAD_MISSING') {
+            return res.status(409).json({ error: err.message, code: err.code });
+        }
+        next(err);
+    }
+});
+
+// Explicit reclaim of archive rows the live database no longer references.
+// Refuses when the database cannot be loaded — without it every row would
+// look orphaned.
+app.post('/api/db/archive/purge-orphans', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const result = await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) return { error: 'Database unavailable — refusing to purge' };
+            const db = dbCache[DB_HEX_KEY];
+            if (!db || !Array.isArray(db.characters)) return { error: 'Database decode failed — refusing to purge' };
+            return { ok: true, ...purgeOrphanArchiveRows(db) };
+        });
+        if (result.error) return res.status(400).json(result);
+        logger.info(`[Archive] purged ${result.deleted} orphan row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
+// Permanent deletion of a deactivated (trashed) character: every archive row
+// and index row of the chaId. The client drops the stub from its database
+// itself; a chaId that is still active is refused so a stale trash view can
+// never delete rows a live character may be re-deactivated against.
+app.delete('/api/characters/:chaId/archive', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    const chaId = req.params.chaId;
+    if (!isArchivableChaId(chaId)) {
+        return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
+    }
+    try {
+        const result = await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) return { status: 404, error: 'No database', code: 'ARCHIVE_NO_DB' };
+            const db = dbCache[DB_HEX_KEY];
+            if ((Array.isArray(db.characters) ? db.characters : []).some((c) => c?.chaId === chaId)) {
+                return { status: 409, error: 'Character is active', code: 'ARCHIVE_ALREADY_ACTIVE' };
+            }
+            const payloadKeys = listArchivePayloadKeysFor(chaId);
+            const metaKeys = kvList(ARCHIVE_META_PREFIX + chaId + '/');
+            let bytes = 0;
+            for (const key of payloadKeys) bytes += kvSize(key) || 0;
+            sqliteDb.transaction(() => {
+                for (const key of payloadKeys) kvDel(key);
+                for (const key of metaKeys) kvDel(key);
+            })();
+            return { ok: true, deleted: payloadKeys.length, metas: metaKeys.length, bytes };
+        });
+        if (result.error) return res.status(result.status).json({ error: result.error, code: result.code });
+        logger.info(`[Archive] deleted ${chaId}: ${result.deleted} row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
 // ── Storage dashboard endpoints ──────────────────────────────────────────────
 
 const DB_BLOB_KEY = 'database/database.bin';
 const DB_BACKUP_PREFIX = 'database/dbbackup-';
-const ASSET_PREFIXES = ['assets/', 'remotes/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/'];
+// createBackupAndRotate names snapshots `${DB_BACKUP_PREFIX}${digits}.bin`;
+// the digits double as the plugin-storage snapshot id.
+const DB_BACKUP_KEY_RE = /^database\/dbbackup-(\d+)\.bin$/;
+const ASSET_PREFIXES = ['assets/', 'remotes/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'archive/', 'archive-meta/'];
+const AUTO_SWEEP_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function statsBasename(s) {
     if (!s) return '';
     return String(s).replace(/\\/g, '/').split('/').pop();
+}
+
+// Pull "assets/..." path references out of an arbitrary value. Non-string
+// values are serialized first so references nested inside plugin-stored JSON
+// (objects, arrays) are found too. Mirrors globalApi's extractAssetRefs.
+function extractAssetRefsFromText(value) {
+    let text;
+    if (typeof value === 'string') text = value;
+    else {
+        try { text = JSON.stringify(value) ?? ''; } catch { return []; }
+    }
+    return Array.from(text.matchAll(/assets[/\\][\w-]+\.\w+/g), (m) => m[0]);
+}
+
+// V3 plugin persistent storage lives in kv (cache/plugin-storage/*.json), not
+// in the DB blob, and may hold saveAsset paths. Returns basenames so callers
+// can union it with buildUncleanableSet before deciding what is orphaned.
+function collectPluginStorageAssetRefs() {
+    const set = new Set();
+    // plugin-storage/ is the former db.pluginCustomStorage; the DB blob's
+    // field is now always empty, so it must be scanned here instead.
+    for (const key of [...kvList('cache/plugin-storage/'), ...kvList(pluginStorage.PREFIX)]) {
+        try {
+            const raw = kvGet(key);
+            if (!raw) continue;
+            const text = Buffer.isBuffer(raw) ? raw.toString('utf-8') : String(raw);
+            for (const ref of extractAssetRefsFromText(text)) {
+                const bn = statsBasename(ref);
+                if (bn) set.add(bn);
+            }
+        } catch { /* unreadable entry — skip */ }
+    }
+    return set;
+}
+
+// The persisted blob is currently hydrated for upstream compatibility, but
+// manifests are authoritative for the lazy client view and will remain so
+// after a future slim-database cutover. Union live manifest paths so a
+// partial/stripped object (the warm dbCache always is) can never make
+// referenced assets look orphaned. Throws when a manifest fails to verify —
+// callers must then refuse to purge / report the count as unavailable.
+function addLiveManifestRefs(uncleanable) {
+    for (const descriptor of assetManifestStore.listLiveDescriptors()) {
+        const verified = assetManifestStore.verifyManifest(descriptor.id);
+        if (!verified.ok) {
+            throw new Error(`Asset manifest verification failed: ${descriptor.id} (${verified.error})`);
+        }
+        for (const item of assetManifestStore.loadItems(descriptor.id) || []) {
+            const basename = statsBasename(item?.[1]);
+            if (basename) uncleanable.add(basename);
+        }
+    }
 }
 
 // Every asset reference reachable from the DB. Mirrors
@@ -5219,6 +6842,8 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
             if (Array.isArray(cha.additionalAssets)) for (const em of cha.additionalAssets) add(em?.[1]);
             if (cha.vits?.files) for (const k of Object.keys(cha.vits.files)) add(cha.vits.files[k]);
             if (Array.isArray(cha.ccAssets)) for (const a of cha.ccAssets) add(a?.uri);
+            // GPT-SoVITS reference audio — assetId holds the full "assets/..." path.
+            add(cha.gptSoVitsConfig?.ref_audio_data?.assetId);
         }
     }
     if (Array.isArray(dbObj.modules)) {
@@ -5230,6 +6855,9 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
     if (Array.isArray(dbObj.personas)) {
         for (const p of dbObj.personas) {
             add(p?.icon);
+            // Legacy `image` alongside `icon` on card-imported personas. Unread
+            // by current code but still a live reference — see getUncleanables.
+            add(p?.image);
             const embedded = p?.embeddedModule;
             if (includeModuleAssets && Array.isArray(embedded?.assets)) for (const a of embedded.assets) add(a?.[1]);
             add(embedded?.icon);
@@ -5240,7 +6868,130 @@ function buildUncleanableSet(dbObj, { includeModuleAssets = true } = {}) {
             if (item && typeof item === 'object' && 'imgFile' in item) add(item.imgFile);
         }
     }
+    // Plugins can persist asset paths (from risuai.saveAsset) anywhere inside
+    // their storage — as plain strings or nested in JSON values — so scan the
+    // serialized text for "assets/..." references instead of assuming a structure.
+    if (dbObj.pluginCustomStorage && typeof dbObj.pluginCustomStorage === 'object') {
+        for (const value of Object.values(dbObj.pluginCustomStorage)) {
+            for (const ref of extractAssetRefsFromText(value)) add(ref);
+        }
+    }
     return set;
+}
+
+function decodeRemoteMetaLastUsed(raw) {
+    try {
+        if (!raw) return null;
+        const text = Buffer.isBuffer(raw) ? raw.toString('utf-8') : String(raw);
+        const parsed = JSON.parse(text);
+        const lastUsed = Number(parsed?.lastUsed);
+        return Number.isFinite(lastUsed) ? lastUsed : null;
+    } catch {
+        return null;
+    }
+}
+
+async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemotes = false, checkpointLabel = 'AssetSweep' } = {}) {
+    await flushPendingDb();
+    const raw = kvGet(DB_BLOB_KEY);
+    if (!raw) return { error: 'No database blob' };
+    const dbObj = await decodeRisuSave(raw);
+    if (!dbObj || !Array.isArray(dbObj.characters)) return { error: 'Database decode failed' };
+
+    const uncleanable = buildUncleanableSet(dbObj);
+    const assets = includeAssets ? kvListWithSizesAndUpdatedAt('assets/') : [];
+
+    try {
+        addLiveManifestRefs(uncleanable);
+    } catch (error) {
+        return { error: `Manifest reference scan failed — refusing to purge: ${error?.message || error}` };
+    }
+    try {
+        addArchivedCharacterRefs(uncleanable, dbObj);
+    } catch (error) {
+        return { error: `Deactivated-character reference scan failed — refusing to purge: ${error?.message || error}` };
+    }
+
+    // A walker that returns nothing while assets exist means the decode
+    // produced a shape we do not understand — every asset would look orphaned.
+    // Refuse rather than delete the library. Checked before plugin-storage refs
+    // are unioned in so those can't mask a bad walk.
+    if (uncleanable.size === 0 && assets.length > 0) {
+        return { error: 'Reference scan produced no references — refusing to purge' };
+    }
+    for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
+
+    const now = Date.now();
+    const assetVictims = includeAssets
+        ? assets.filter((it) => {
+            if (uncleanable.has(statsBasename(it.key))) return false;
+            if (assetGraceMs > 0 && now - Number(it.updated_at || 0) <= assetGraceMs) return false;
+            return true;
+        })
+        : [];
+
+    const remoteVictims = [];
+    const remoteMetaCreates = [];
+    let remotesScanned = 0;
+    if (includeRemotes) {
+        const characterIds = new Set(dbObj.characters.map((v) => v?.chaId).filter(Boolean));
+        // A deactivated character still owns its remote cache.
+        for (const stub of archivedStubsOf(dbObj)) characterIds.add(stub.chaId);
+        const remoteRows = kvListWithSizesAndUpdatedAt('remotes/');
+        const remoteByKey = new Map(remoteRows.map((it) => [it.key, it]));
+        for (const it of remoteRows) {
+            if (it.key.endsWith('.meta')) continue;
+            remotesScanned++;
+            const base = statsBasename(it.key);
+            if (!base.endsWith('.local.bin')) continue;
+            const chaId = base.slice(0, -'.local.bin'.length);
+            if (characterIds.has(chaId)) continue;
+
+            const metaKey = `${it.key}.meta`;
+            const meta = remoteByKey.get(metaKey);
+            if (!meta) {
+                remoteMetaCreates.push(metaKey);
+                continue;
+            }
+            const lastUsed = decodeRemoteMetaLastUsed(kvGet(metaKey));
+            const newestUse = Math.max(Number(it.updated_at || 0), lastUsed ?? 0);
+            if (now - newestUse > AUTO_SWEEP_GRACE_MS) {
+                remoteVictims.push(it);
+                remoteVictims.push(meta);
+            }
+        }
+
+        for (const it of remoteRows) {
+            if (!it.key.endsWith('.meta')) continue;
+            const remoteKey = it.key.slice(0, -'.meta'.length);
+            if (!remoteByKey.has(remoteKey)) {
+                remoteVictims.push(it);
+            }
+        }
+    }
+
+    const victims = [...assetVictims, ...remoteVictims];
+    sqliteDb.transaction(() => {
+        for (const key of remoteMetaCreates) {
+            kvSet(key, Buffer.from(JSON.stringify({ lastUsed: now })));
+        }
+        for (const it of victims) kvDel(it.key);
+    })();
+
+    const deleted = victims.length;
+    const bytes = victims.reduce((sum, it) => sum + it.size, 0);
+    if (deleted > 0) {
+        try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn(`[${checkpointLabel}] checkpoint failed:`, e?.message || e); }
+    }
+
+    return {
+        ok: true,
+        deleted: assetVictims.length,
+        assetsDeleted: assetVictims.length,
+        remotesDeleted: remoteVictims.length,
+        bytes,
+        scanned: assets.length + remotesScanned,
+    };
 }
 
 function statSafe(p) {
@@ -5283,9 +7034,15 @@ async function sumInlayFsBytes() {
 async function estimateServerBackupSize() {
     let total = 0;
     total += kvSize(DB_BLOB_KEY) || 0;
+    // Plugin storage is re-embedded into database.risudat on export.
+    for (const it of pluginStorage.list()) total += it.size;
     for (const it of kvListWithSizes('assets/')) total += it.size;
     for (const it of kvListWithSizes('inlay_meta/')) total += it.size;
     for (const e of listColdStorageBackupEntries()) total += e.size;
+    // Deactivated characters are inlined into database.risudat on export.
+    // Counting every archive row (orphans included) over-estimates, which is
+    // the safe direction for a free-space preflight.
+    for (const k of kvList(ARCHIVE_PREFIX)) total += kvSize(k) || 0;
     total += await sumInlayFsBytes();
     return total;
 }
@@ -5350,7 +7107,7 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
         let backupTotal = 0;
         let backupOldest = null, backupNewest = null;
         for (const k of backupKeys) {
-            const sz = kvSize(k) || 0;
+            const sz = (kvSize(k) || 0) + snapshotPluginBytes(k);
             backupTotal += sz;
             const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
             if (Number.isFinite(tsRaw)) {
@@ -5361,6 +7118,14 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
         }
         prefixes[DB_BACKUP_PREFIX] = { totalSize: backupTotal, count: backupKeys.length };
         for (const p of ASSET_PREFIXES) {
+            if (p === ARCHIVE_PREFIX) {
+                // Chunk-routed rows hold only a marker in kv; report logical size.
+                const keys = kvList(p);
+                let total = 0;
+                for (const k of keys) total += kvSize(k) || 0;
+                prefixes[p] = { totalSize: total, count: keys.length };
+                continue;
+            }
             const items = kvListWithSizes(p);
             let total = 0;
             for (const it of items) total += it.size;
@@ -5385,29 +7150,51 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
         } catch { /* backups dir may not exist */ }
 
         // Quick estimates from in-memory cache only — never decode the BLOB just for stats.
-        let trashed = { count: 0, expiredCount: 0, available: false };
+        let trashed = { count: 0, available: false };
         let orphan = { count: 0, totalSize: 0, available: false };
+        let archiveOrphan = { count: 0, totalSize: 0, available: false };
         const stripped = dbCache[DB_HEX_KEY];
+        if (stripped && Array.isArray(stripped.characters)) {
+            try {
+                const rows = listOrphanArchiveRows(stripped);
+                archiveOrphan = { count: rows.payloads.length, totalSize: rows.bytes, available: true };
+            } catch (error) {
+                logger.warn(`[Stats] archive orphan scan skipped: ${error?.message || error}`);
+            }
+        }
         if (stripped?.characters) {
-            const now = Date.now();
-            const GRACE = 1000 * 60 * 60 * 24 * 3;
             for (const c of stripped.characters) {
-                if (c?.trashTime) {
-                    trashed.count++;
-                    if (c.trashTime + GRACE < now) trashed.expiredCount++;
-                }
+                if (c?.trashTime) trashed.count++;
+            }
+            for (const stub of archivedStubsOf(stripped)) {
+                if (isValidArchivedAt(stub.trashedAt)) trashed.count++;
             }
             trashed.available = true;
         }
-        if (stripped) {
-            const uncleanable = buildUncleanableSet(stripped);
-            for (const it of kvListWithSizes('assets/')) {
-                if (!uncleanable.has(statsBasename(it.key))) {
-                    orphan.count++;
-                    orphan.totalSize += it.size;
+        // `characters` must be an array: a decode failure parks `{}` in dbCache,
+        // and walking that yields an empty reference set — which would report
+        // every stored asset as an orphan.
+        // dbCache holds the stripped (manifest-descriptor) shape, so the
+        // walker alone misses every lazy character/module asset — union the
+        // live manifests exactly like the purge path does, or the dashboard
+        // reports the whole library as orphaned while purge deletes nothing.
+        if (stripped && Array.isArray(stripped.characters)) {
+            try {
+                const uncleanable = buildUncleanableSet(stripped);
+                addLiveManifestRefs(uncleanable);
+                addArchivedCharacterRefs(uncleanable, stripped);
+                for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
+                for (const it of kvListWithSizes('assets/')) {
+                    if (!uncleanable.has(statsBasename(it.key))) {
+                        orphan.count++;
+                        orphan.totalSize += it.size;
+                    }
                 }
+                orphan.available = true;
+            } catch (error) {
+                logger.warn(`[Stats] orphan scan skipped: ${error?.message || error}`);
+                orphan = { count: 0, totalSize: 0, available: false };
             }
-            orphan.available = true;
         }
 
         const estimatedBackupSize = await estimateServerBackupSize();
@@ -5433,6 +7220,7 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
             },
             trashed,
             orphan,
+            archiveOrphan,
             etag: dbEtag,
         });
     } catch (err) { next(err); }
@@ -5514,19 +7302,63 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
             });
         }
 
-        const uncleanable = buildUncleanableSet(dbObj);
-        let orphanCount = 0, orphanTotal = 0;
-        for (const it of kvListWithSizes('assets/')) {
-            if (!uncleanable.has(statsBasename(it.key))) {
-                orphanCount++;
-                orphanTotal += it.size;
+        // Deactivated characters are not in dbObj.characters; list them from
+        // their stubs so the dashboard shows where the bytes went and can
+        // offer to re-activate. Sizes come from the archive-meta index.
+        for (const stub of archivedStubsOf(dbObj)) {
+            let meta = null;
+            try { meta = readArchiveMeta(stub.chaId, stub.archivedAt); } catch { meta = null; }
+            const refs = meta ? meta.assetRefs : [stub.image];
+            let imgBytes = remoteSize.get(stub.chaId) || 0;
+            for (const ref of refs) {
+                const bn = statsBasename(ref);
+                if (!bn || claimed.has(bn)) continue;
+                const sz = assetSize.get(bn);
+                if (sz != null) {
+                    imgBytes += sz;
+                    claimed.add(bn);
+                }
             }
+            const cardBytes = meta?.cardBytes ?? 0;
+            const chatBytes = meta?.chatBytes ?? 0;
+            characters.push({
+                chaId: stub.chaId,
+                name: stub.name || '',
+                image: stub.image || '',
+                trashed: isValidArchivedAt(stub.trashedAt),
+                archived: true,
+                archiveMissing: !meta || !hasArchivePayload(stub.chaId, stub.archivedAt),
+                cardBytes,
+                imgBytes,
+                chatBytes,
+                totalBytes: cardBytes + imgBytes + chatBytes,
+            });
+        }
+
+        // Same fail-closed rule as /api/db/stats: an unreadable reference
+        // source must not make the whole library look orphaned.
+        let orphan = { count: 0, totalSize: 0, available: false };
+        try {
+            const uncleanable = buildUncleanableSet(dbObj);
+            addLiveManifestRefs(uncleanable);
+            addArchivedCharacterRefs(uncleanable, dbObj);
+            for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
+            let orphanCount = 0, orphanTotal = 0;
+            for (const it of kvListWithSizes('assets/')) {
+                if (!uncleanable.has(statsBasename(it.key))) {
+                    orphanCount++;
+                    orphanTotal += it.size;
+                }
+            }
+            orphan = { count: orphanCount, totalSize: orphanTotal, available: true };
+        } catch (error) {
+            logger.warn(`[Stats] per-character orphan scan skipped: ${error?.message || error}`);
         }
 
         characters.sort((a, b) => b.totalBytes - a.totalBytes);
         res.json({
             characters,
-            orphan: { count: orphanCount, totalSize: orphanTotal },
+            orphan,
             chatBytesNote: 'JSON.stringify estimate; on-disk msgpack ~0.6×',
             etag: dbEtag,
         });
@@ -5589,6 +7421,44 @@ app.get('/api/db/stats/modules', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+// Delete every assets/* row no reference in the database points at. The count
+// shown by /api/db/stats comes from the in-memory stripped cache; this pass
+// recomputes from the persisted blob instead, so the deletion is decided by the
+// same bytes a backup would carry rather than by cache state.
+app.post('/api/db/assets/purge-orphans', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const result = await queueStorageOperation(async () => {
+            const sweep = await computeAssetSweep({ includeAssets: true, checkpointLabel: 'PurgeOrphans' });
+            if (sweep.error) return sweep;
+            return { ok: true, deleted: sweep.deleted, bytes: sweep.bytes, scanned: sweep.scanned };
+        });
+        if (result.error) return res.status(400).json(result);
+        logger.info(`[PurgeOrphans] removed ${result.deleted}/${result.scanned} assets (${result.bytes} bytes)`);
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
+app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        const includeAssets = req.body?.assets === true;
+        const result = await queueStorageOperation(async () => {
+            return computeAssetSweep({
+                includeAssets,
+                assetGraceMs: AUTO_SWEEP_GRACE_MS,
+                includeRemotes: true,
+                checkpointLabel: 'AutoSweep',
+            });
+        });
+        if (result.error) return res.status(400).json(result);
+        logger.info(`[AutoSweep] removed assets=${result.assetsDeleted}, remotes=${result.remotesDeleted}, scanned=${result.scanned}, bytes=${result.bytes}`);
+        res.json(result);
+    } catch (err) { next(err); }
+});
+
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
@@ -5597,11 +7467,14 @@ app.post('/api/db/optimize', async (req, res, next) => {
         const dbFilePath = path.join(saveDir, 'risuai.db');
         const preDbSize = statSafe(dbFilePath)?.size ?? 0;
 
+        // VACUUM peaks at ~2x the DB size on disk: the transient copy it builds
+        // (routed to the save dir via SQLITE_TMPDIR) plus the WAL inflating to
+        // roughly the full DB while the copy is written back.
         const { free } = await diskFreeStat(saveDir);
-        if (preDbSize > 0 && free != null && free < preDbSize * 1.2) {
+        if (preDbSize > 0 && free != null && free < preDbSize * 2.2) {
             return res.status(400).json({
                 error: 'Insufficient disk space for VACUUM',
-                required: Math.ceil(preDbSize * 1.2),
+                required: Math.ceil(preDbSize * 2.2),
                 free,
             });
         }
@@ -5615,7 +7488,16 @@ app.post('/api/db/optimize', async (req, res, next) => {
             let gcDeleted = 0;
             try { gcDeleted = gcChunks(); } catch (e) { logger.warn('[Optimize] chunk gc failed:', e?.message || e); }
             try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] checkpoint failed:', e?.message || e); }
-            sqliteDb.exec('VACUUM');
+            // VACUUM copies the entire DB into a transient database that honors
+            // temp_store. With the session-wide temp_store=MEMORY that copy
+            // lands in RAM and OOM-kills the process on multi-GB DBs, so spill
+            // it to disk (SQLITE_TMPDIR = save dir) for the duration.
+            sqliteDb.pragma('temp_store = FILE');
+            try {
+                sqliteDb.exec('VACUUM');
+            } finally {
+                sqliteDb.pragma('temp_store = MEMORY');
+            }
             // VACUUM streams the whole DB through the WAL; without this checkpoint the
             // -wal file stays inflated until the next 5-min background TRUNCATE.
             try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] post-VACUUM checkpoint failed:', e?.message || e); }
@@ -5718,7 +7600,7 @@ app.put('/api/db/snapshots/limits', async (req, res, next) => {
 app.get('/api/db/snapshots', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
-        const out = kvList(DB_BACKUP_PREFIX).map((key) => {
+        const out = listSnapshotKeys().map((key) => {
             const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
             const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
             // Logical size — the full data this snapshot represents (the whole DB),
@@ -5727,7 +7609,7 @@ app.get('/api/db/snapshots', async (req, res, next) => {
             // (kvSize reassembles via the manifest; the marker's 13 bytes are not
             // what a user wants to see for a full backup.) Trimming still sizes by
             // snapshotFootprint in db.cjs, so this display change can't over-trim.
-            return { key, size: kvSize(key) || 0, timestamp: ts };
+            return { key, size: (kvSize(key) || 0) + snapshotPluginBytes(key), timestamp: ts };
         }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
         res.json({ snapshots: out });
     } catch (err) { next(err); }
@@ -5738,11 +7620,12 @@ app.delete('/api/db/snapshots', async (req, res, next) => {
     if (!checkActiveSession(req, res)) return;
     try {
         const key = typeof req.query?.key === 'string' ? req.query.key : '';
-        // Restrict to snapshot prefix — never let this endpoint touch other kv keys.
-        if (!key.startsWith(DB_BACKUP_PREFIX)) {
+        // Exact snapshot shape only — never let this endpoint touch other kv
+        // keys, nor derive a plugin snapshot id from a malformed name.
+        if (!isSnapshotKey(key)) {
             return res.status(400).json({ error: 'Invalid snapshot key' });
         }
-        kvDel(key);
+        deleteSnapshot(key);
         res.json({ ok: true });
     } catch (err) { next(err); }
 });
@@ -5756,7 +7639,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
     if (!checkActiveSession(req, res)) return;
     try {
         const key = typeof req.body?.key === 'string' ? req.body.key : '';
-        if (!key.startsWith(DB_BACKUP_PREFIX)) {
+        if (!isSnapshotKey(key)) {
             return res.status(400).json({ error: 'Invalid snapshot key' });
         }
         const blob = kvGet(key);
@@ -5768,7 +7651,13 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             // /api/db/optimize. Without this, an in-flight save could land
             // after kvCopyValue and overwrite the restored snapshot.
             await flushPendingDb();
-            kvCopyValue(key, DB_BLOB_KEY);
+            // Blob and plugin rows come back together: the live plugin set is
+            // replaced by exactly the snapshot's (empty for a pre-split
+            // snapshot, whose data the decode below re-splits from the blob).
+            sqliteDb.transaction(() => {
+                kvCopyValue(key, DB_BLOB_KEY);
+                pluginStorage.restoreFrom(snapshotPluginId(key));
+            })();
             invalidateDbCache();
             // Snapshot may pre-date the remote-block migration. Clear the marker
             // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
@@ -5967,6 +7856,25 @@ app.get('/api/public-stats', async (req, res) => {
     }
 });
 
+// ── Supporters proxy (Patreon list via update worker) ───────────────────────
+const SUPPORTERS_URL = UPDATE_CHECK_URL.replace(/\/check$/, '/supporters');
+const SUPPORTER_NAME_URL = UPDATE_CHECK_URL.replace(/\/check$/, '/patreon/name');
+let supportersCache = { at: 0, data: null };
+app.get('/api/supporters', async (req, res) => {
+    if (UPDATE_CHECK_DISABLED) { res.json({ disabled: true, supporters: [], tiers: [] }); return; }
+    if (supportersCache.data && Date.now() - supportersCache.at < 60_000) { res.json(supportersCache.data); return; }
+    try {
+        const r = await fetch(SUPPORTERS_URL);
+        if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }
+        const data = await r.json();
+        data.nameUrl = SUPPORTER_NAME_URL;
+        supportersCache = { at: Date.now(), data };
+        res.json(data);
+    } catch {
+        res.status(502).json({ error: 'fetch failed' });
+    }
+});
+
 // ── Update check endpoint ────────────────────────────────────────────────────
 app.get('/api/update-check', async (req, res) => {
     const currentVersion = getCurrentVersion();
@@ -6121,13 +8029,18 @@ app.post('/api/self-update', async (req, res) => {
         const isWin = process.platform === 'win32';
         const updateTmp = path.join(appDir, '.update-tmp');
 
-        // Restore from a previous interrupted update if leftover exists
+        // Restore from a previous interrupted update only when its in-progress
+        // marker is still there. A leftover backup/ alone is not proof of an
+        // interrupted update: on Windows the running launcher exe keeps
+        // backup/PocketRisu.exe locked, so the restart script's rmdir leaves
+        // the folder behind after a SUCCESSFUL update — restoring from it
+        // would roll the app back to the previous version.
         const prevBackup = path.join(updateTmp, 'backup');
-        try {
-            await fs.access(prevBackup);
+        const inProgressMarker = path.join(updateTmp, 'in-progress');
+        if (existsSync(inProgressMarker) && existsSync(prevBackup)) {
             console.log('[Update] Restoring files from previous interrupted update...');
             await restoreBackup(prevBackup, appDir);
-        } catch { /* no leftover */ }
+        }
         await fs.rm(updateTmp, { recursive: true, force: true }).catch(() => {});
         await fs.mkdir(updateTmp, { recursive: true });
 
@@ -6141,17 +8054,61 @@ app.post('/api/self-update', async (req, res) => {
         } catch { /* no user certs */ }
 
         // Keep set — matches updater.cjs + user data/config that must survive updates
-        const keep = new Set(['save', 'backups', '.installed-version', '.update-tmp', 'scripts', '.env', '.npmrc', '.portable']);
+        const keep = new Set(['save', 'backups', '.installed-version', '.installed-manifest', '.update-tmp', 'scripts', '.env', '.npmrc', '.portable']);
         if (isWin) keep.add('bin');
+        const customBackupKeep = customBackupKeepEntry(appDir);
+        if (customBackupKeep && !keep.has(customBackupKeep)) {
+            console.log(`[Self-Update] Preserving custom backup directory: ${customBackupKeep}/`);
+            keep.add(customBackupKeep);
+        }
+
+        // Managed set — only entries the app shipped (new package contents ∪
+        // previously recorded manifest) may be removed. Anything else in the
+        // app root is a user file and must survive the update untouched.
+        const manifestPath = path.join(appDir, '.installed-manifest');
+        let oldManifest = [];
+        let hasOldManifest = false;
+        try {
+            oldManifest = (await fs.readFile(manifestPath, 'utf-8'))
+                .split('\n').map(s => s.trim()).filter(Boolean);
+            hasOldManifest = true;
+        } catch { /* pre-manifest install */ }
+        const newEntries = await fs.readdir(sourceDir);
+        const managed = new Set([...newEntries, ...oldManifest]);
+
+        // A user file whose name collides with an entry the new release
+        // introduces would be overwritten in Phase 2 — evacuate it to backups/
+        // instead of losing it. Only decidable when a previous manifest exists.
+        const isConflict = (e) => hasOldManifest
+            && !oldManifest.includes(e) && newEntries.includes(e);
+        const conflictDir = path.join(appDir, 'backups', `update-conflict-v${targetVersion}`);
+        // A retried update may have evacuated the same name before — never overwrite
+        const conflictDest = (e) => {
+            let dest = path.join(conflictDir, e);
+            for (let n = 1; existsSync(dest); n++) dest = path.join(conflictDir, `${e}.${n}`);
+            return dest;
+        };
 
         // Phase 1: move old files to backup — rollback immediately on any failure
         const backupDir = path.join(updateTmp, 'backup');
         await fs.mkdir(backupDir, { recursive: true });
+        // Marks "app files are mid-replacement": present from the first move
+        // until the new files are verified in place. Only then does a leftover
+        // backup/ mean an interrupted update (see the restore check above).
+        await fs.writeFile(inProgressMarker, `v${targetVersion}`);
 
+        const preserved = [];
         const oldEntries = await fs.readdir(appDir);
         for (const e of oldEntries) {
             if (keep.has(e)) continue;
+            if (!managed.has(e)) { preserved.push(e); continue; }
             try {
+                if (isConflict(e)) {
+                    console.log(`[Update] User file "${e}" collides with a new app file — moving it to backups/update-conflict-v${targetVersion}/`);
+                    await fs.mkdir(conflictDir, { recursive: true });
+                    await moveAcrossVolumes(path.join(appDir, e), conflictDest(e));
+                    continue;
+                }
                 await fs.rename(path.join(appDir, e), path.join(backupDir, e));
             } catch (backupErr) {
                 logger.error(`[Update] Failed to back up ${e}: ${backupErr.message}`);
@@ -6162,13 +8119,15 @@ app.post('/api/self-update', async (req, res) => {
                     : 'Update failed: some files are in use. Stop the server first, then try again.');
             }
         }
+        if (preserved.length) {
+            console.log(`[Update] Preserving user files: ${preserved.join(', ')}`);
+        }
 
         // Phase 2: move new files from extracted to app root
         const skipMove = new Set(['save', 'scripts']);
         if (isWin) skipMove.add('bin');
         const moved = [];
         try {
-            const newEntries = await fs.readdir(sourceDir);
             for (const e of newEntries) {
                 if (skipMove.has(e)) continue;
                 const dest = path.join(appDir, e);
@@ -6203,6 +8162,14 @@ app.post('/api/self-update', async (req, res) => {
                 await fs.copyFile(path.join(newScripts, f), path.join(appDir, 'scripts', f));
             }
         } catch { /* no scripts in release */ }
+
+        // Record what this release shipped, so the next update knows which
+        // entries are app-managed and leaves everything else alone.
+        await fs.writeFile(manifestPath, newEntries.join('\n') + '\n').catch(() => {});
+
+        // App files are complete and verified: a leftover backup/ from here on
+        // must never be restored over them.
+        await fs.rm(inProgressMarker, { force: true }).catch(() => {});
 
         // Phase 4 (Windows): stage bin/ for restart script to apply after exit
         if (isWin) {
@@ -6239,42 +8206,54 @@ app.post('/api/self-update', async (req, res) => {
                 // Windows: use a .bat script to apply bin/, finalize version, and restart.
                 // A bat script can replace bin/node.exe after the Node process exits,
                 // avoiding file-lock issues that a Node child process would hit.
+                //
+                // cmd.exe parses .bat files in the OEM code page (e.g. CP949 on Korean
+                // Windows), not UTF-8, so any non-ASCII path (Korean user name, "바탕 화면")
+                // written literally into the script would be mangled and every command
+                // would fail. Keep the script pure ASCII and pass paths through environment
+                // variables, which reach cmd.exe as UTF-16 via CreateProcessW.
                 const batScript = path.join(os.tmpdir(), `risu-restart-${Date.now()}.bat`);
                 const utmp = path.join(appDir, '.update-tmp');
-                const binDir = path.join(appDir, 'bin');
-                const binBackup = path.join(utmp, 'old-bin');
                 const batLines = [
                     '@echo off',
-                    'timeout /t 3 /nobreak >nul',
+                    // Wait ~3s for the Node process to exit before touching
+                    // bin/. Not `timeout`: with stdio ignored, stdin is NUL
+                    // and timeout exits at once ("input redirection is not
+                    // supported"); ping does not read stdin.
+                    'ping -n 4 127.0.0.1 >nul',
                     // Apply staged bin/: backup current → copy new → on failure restore backup
-                    `if exist "${path.join(utmp, 'new-bin')}\\" (`,
-                    `  if exist "${binDir}\\" (`,
-                    `    xcopy /E /I /Y "${binDir}\\*" "${binBackup}\\" >nul`,
-                    `  )`,
-                    `  xcopy /E /I /Y "${path.join(utmp, 'new-bin')}\\*" "${binDir}\\" >nul`,
-                    `  if errorlevel 1 (`,
-                    `    echo [Update] bin/ copy failed, restoring backup...`,
-                    `    if exist "${binBackup}\\" (`,
-                    `      xcopy /E /I /Y "${binBackup}\\*" "${binDir}\\" >nul`,
-                    `    )`,
-                    `    echo [Update] bin/ restored. Staged files kept for retry.`,
-                    `    goto start`,
-                    `  )`,
-                    `)`,
+                    'if exist "%RISU_UTMP%\\new-bin\\" (',
+                    '  if exist "%RISU_APP_DIR%\\bin\\" (',
+                    '    xcopy /E /I /Y "%RISU_APP_DIR%\\bin\\*" "%RISU_UTMP%\\old-bin\\" >nul',
+                    '  )',
+                    '  xcopy /E /I /Y "%RISU_UTMP%\\new-bin\\*" "%RISU_APP_DIR%\\bin\\" >nul',
+                    '  if errorlevel 1 (',
+                    '    echo [Update] bin/ copy failed, restoring backup...',
+                    '    if exist "%RISU_UTMP%\\old-bin\\" (',
+                    '      xcopy /E /I /Y "%RISU_UTMP%\\old-bin\\*" "%RISU_APP_DIR%\\bin\\" >nul',
+                    '    )',
+                    '    echo [Update] bin/ restored. Staged files kept for retry.',
+                    '    goto start',
+                    '  )',
+                    ')',
                     // Finalize version marker only after successful bin/ copy
-                    `if exist "${path.join(utmp, 'latest-version')}" (`,
-                    `  copy /Y "${path.join(utmp, 'latest-version')}" "${path.join(appDir, '.installed-version')}" >nul`,
-                    `)`,
+                    'if exist "%RISU_UTMP%\\latest-version" (',
+                    '  copy /Y "%RISU_UTMP%\\latest-version" "%RISU_APP_DIR%\\.installed-version" >nul',
+                    ')',
                     // Cleanup .update-tmp (includes old-bin backup)
-                    `rmdir /s /q "${utmp}" 2>nul`,
+                    'rmdir /s /q "%RISU_UTMP%" 2>nul',
                     ':start',
                     // Start server with correct working directory
-                    `cd /d "${appDir}"`,
-                    `start "" "${path.join(appDir, 'bin', 'node.exe')}" "${path.join(appDir, 'server', 'node', 'server.cjs')}"`,
+                    'cd /d "%RISU_APP_DIR%"',
+                    'start "" "%RISU_APP_DIR%\\bin\\node.exe" "%RISU_APP_DIR%\\server\\node\\server.cjs"',
                     'exit /b 0',
                 ];
-                writeFileSync(batScript, batLines.join('\r\n'));
-                spawn('cmd.exe', ['/c', batScript], { detached: true, stdio: 'ignore' }).unref();
+                writeFileSync(batScript, batLines.join('\r\n'), 'ascii');
+                spawn('cmd.exe', ['/c', batScript], {
+                    detached: true,
+                    stdio: 'ignore',
+                    env: Object.assign({}, process.env, { RISU_APP_DIR: appDir, RISU_UTMP: utmp }),
+                }).unref();
             } else {
                 // Unix: Node restart helper with port-check to avoid clashing with process managers
                 const restartScript = path.join(os.tmpdir(), `risu-restart-${Date.now()}.cjs`);
