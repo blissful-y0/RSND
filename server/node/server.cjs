@@ -4009,17 +4009,10 @@ app.get('/api/remove', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    // Unlike ordinary write endpoints, asset deletion cannot safely support
-    // legacy clients without a writer identity: an old cached bundle is one of
-    // the exact ways the shared-store cleanup race can recur.
-    if (!req.headers['x-session-id']) {
-        res.status(428).send({
-            error: 'Asset/storage deletion requires an active client session',
-            code: 'SESSION_ID_REQUIRED',
-        });
-        return;
-    }
-    if (!checkActiveSession(req, res)) return;
+    // Keep legacy clients compatible for non-asset KV maintenance, but reject
+    // a stale writer when the client supplies a session identity. Assets and
+    // remotes are blocked below and must use the server-side cleanup path.
+    if (req.headers['x-session-id'] && !checkActiveSession(req, res)) return;
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
         res.status(400).send({ error:'File path required' });
