@@ -18,7 +18,10 @@ test('local binary KV preserves bytes, asset references and the existing backup 
                 apiType: 'openai', botPresets: [], botPresetsId: 0, personas: [], moduleIntergration: [],
             }),
         ])
-        expect((await client.importBackup(encodeBackup([{ name: 'database.risudat', data: database }]))).ok).toBe(true)
+        expect((await client.importBackup(encodeBackup([
+            { name: 'profile.png', data: Buffer.from('profile-fixture') },
+            { name: 'database.risudat', data: database },
+        ]))).ok).toBe(true)
         async function write(key: string, data: Uint8Array) {
             const response = await client.fetch('/api/write', {
                 method: 'POST',
