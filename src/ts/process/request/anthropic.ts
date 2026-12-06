@@ -3,6 +3,7 @@ import { HttpRequest } from "@smithy/protocol-http"
 import { SignatureV4 } from "@smithy/signature-v4"
 import { fetchNative, globalFetch, textifyReadableStream } from "src/ts/globalApi.svelte"
 import { LLMFlags, LLMFormat } from "src/ts/model/modellist"
+import { resolveClaudeThinkingType } from "src/ts/model/types"
 import { registerClaudeObserver } from "src/ts/observer.svelte"
 import { getDatabase } from "src/ts/storage/database.svelte"
 import { replaceAsync, simplifySchema, sleep } from "src/ts/util"
@@ -361,10 +362,12 @@ export async function requestClaude(arg:RequestDataArgumentExtended):Promise<req
     })
 
     // Handle thinking mode: off, adaptive, or budget
-    if(db.thinkingType === 'off'){
+    const thinkingType = resolveClaudeThinkingType(arg.modelInfo.flags, db.thinkingType)
+
+    if(thinkingType === 'off'){
         delete body.thinking
     }
-    else if(db.thinkingType === 'adaptive' && arg.modelInfo.flags.includes(LLMFlags.claudeAdaptiveThinking)){
+    else if(thinkingType === 'adaptive' && arg.modelInfo.flags.includes(LLMFlags.claudeAdaptiveThinking)){
         // Adaptive thinking mode
         delete body.thinking
         body.thinking = { type: 'adaptive' }
@@ -891,7 +894,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                         if(done){
                             break
                         }
-                        parserData += (decoder.decode(value))
+                        parserData += decoder.decode(value, { stream: true })
                         let parts = parserData.split('\n')
                         for(;i<parts.length-1;i++){
                             prevText = text

@@ -26,19 +26,20 @@
     } from "src/ts/stores.svelte";
     import { addCharacter, changeChar, getCharImage, removeChar } from "src/ts/characters";
     import { exportChar } from "src/ts/characterCards";
-    import { activateCharacter, archiveCharacter, deleteTrashedCharacter, promptActivateCharacter, restoreTrashedCharacter, trashDeactivatedCharacter } from "src/ts/characterArchive";
+    import { activateCharacter, archiveCharacter, archiveCharacters, deleteTrashedCharacter, promptActivateCharacter, restoreTrashedCharacter, trashDeactivatedCharacter, type BulkArchiveOutcome } from "src/ts/characterArchive";
     import { checkCharOrder } from "src/ts/globalApi.svelte";
-    import { alertConfirm, alertError, alertInput, alertSelect } from "src/ts/alert";
+    import { alertConfirm, alertError, alertInput, alertSelect, notifySuccess } from "src/ts/alert";
     import { findCharacterIndexbyId } from "src/ts/util";
     import {
-        buildManagerEntries, matchesFilter, matchesSearch, sortEntries,
+        buildGridSections, buildManagerEntries, matchesFilter, matchesSearch, sortEntries,
         type ManagerEntry, type ManagerFilter, type ManagerSort,
     } from "src/ts/characterManager";
     import {
         createFolder, findPlacement, isFolderEntry, moveCharacterInFolder, moveCharacterToFolder,
         moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, type OrderLayoutItem,
     } from "src/ts/characterOrder";
-    import type { folder } from "src/ts/storage/database.svelte";
+    import { folderDisplayMode, type folder } from "src/ts/storage/database.svelte";
+    import { FOLDER_COLOR_CLASS, folderIconComponent } from "./folderIcons";
     import { language } from "src/lang";
 
     interface Props {
@@ -56,6 +57,8 @@
     let selectMode = $state(false);
     let gridCompact = $state(loadGridCompact());
     let selectedIds = $state<Set<string>>(new Set());
+    // A bulk trash / deactivation is running: its buttons stay disabled.
+    let bulkBusy = $state(false);
 
     let search = $derived(externalSearch ?? searchLocal);
     let entries = $derived(buildManagerEntries(DBState.db));
@@ -63,21 +66,13 @@
     let trashEntries = $derived([...entries.values()].filter((e) => e.trashed).filter((e) => matchesSearch(e.name, search)));
     let visible = $derived((e: ManagerEntry) => matchesSearch(e.name, search) && matchesFilter(e, filter));
     let flatList = $derived(sortEntries(liveEntries.filter(visible), sort));
-    // Grid tab: 'order' follows the rail sequence flattened (folders inlined); other sorts reuse flatList.
-    let gridList = $derived.by(() => {
-        if (sort !== 'order') return flatList;
-        const out: ManagerEntry[] = [];
-        const seen = new Set<string>();
-        const push = (id: string) => {
-            const e = entries.get(id);
-            if (e && !e.trashed && !seen.has(id) && visible(e)) { seen.add(id); out.push(e); }
-        };
-        for (const entry of DBState.db.characterOrder) {
-            if (isFolderEntry(entry)) entry.data.forEach(push);
-            else push(entry);
-        }
-        return out;
-    });
+    // Grid tab: 'order' shows the rail as folder sections (empty folders only
+    // while nothing narrows the view, so a new folder shows up right away);
+    // other sorts have no sections and reuse flatList.
+    let gridSections = $derived(sort === 'order'
+        ? buildGridSections(DBState.db.characterOrder, entries, visible, search.length === 0 && filter === 'all')
+        : []);
+    let gridList = $derived(sort === 'order' ? gridSections.flatMap((s) => s.items) : flatList);
     let dragDisabled = $derived(search.length > 0 || filter !== 'all' || selectMode);
     let activeChaId = $derived(DBState.db.characters[$selectedCharID]?.chaId);
     let folders = $derived(DBState.db.characterOrder.filter(isFolderEntry));
@@ -91,6 +86,7 @@
     }
 
     const incremental = createIncrementalList({ pageSize: 60 });
+    let gridShown = $derived(incremental.slice(gridList).length);
     $effect(() => {
         // New sort/filter/search → start the flat list from the top again.
         void flatList; void gridList;
@@ -266,29 +262,70 @@
         clearSelection();
     }
 
+    function bulkList(items: { name: string }[], max = 8): string {
+        const lines = items.slice(0, max).map((it) => `• ${it.name}`);
+        if (items.length > max) lines.push(`• … +${items.length - max}`);
+        return lines.join('\n');
+    }
+
+    // One summary for the whole run: a toast when everything went through,
+    // otherwise an alert naming what was left behind.
+    function reportBulk(outcome: BulkArchiveOutcome, trash: boolean, extraDone = 0) {
+        const done = outcome.done + extraDone;
+        const failed = [...outcome.failed, ...outcome.lost.map((l) => ({ ...l, reason: '' }))];
+        if (outcome.stopped) alertError(language.bulkArchiveStopped);
+        else if (failed.length > 0) alertError(language.bulkArchiveFailed(done, failed.length, bulkList(failed)));
+        else if (done > 0) notifySuccess(language.bulkArchiveDone(done, trash));
+    }
+
     async function bulkDeactivate() {
+        if (bulkBusy) return;
         const targets = selectedEntries().filter((e) => !e.archived);
         if (targets.length === 0) return;
         if (!await alertConfirm(language.deactivateSelectedConfirm(targets.length))) return;
-        for (const e of targets) {
-            // Re-resolve every time: each deactivation shifts db.characters.
-            const idx = findCharacterIndexbyId(e.chaId);
-            if (idx === -1) continue;
-            const ok = await archiveCharacter(idx, { skipConfirm: true });
-            if (!ok) break;
+        bulkBusy = true;
+        try {
+            const first = await archiveCharacters(targets.map((e) => e.chaId));
+            let outcome = first;
+            // Characters with chats that have no content anywhere: one question
+            // for all of them, then one more run that keeps those as empty chats.
+            if (!first.stopped && first.lost.length > 0
+                && await alertConfirm(language.bulkDeactivateLostChats(first.lost.length, bulkList(first.lost)))) {
+                const second = await archiveCharacters(first.lost.map((l) => l.chaId), { acceptLostChats: true });
+                outcome = { done: first.done + second.done, failed: [...first.failed, ...second.failed], lost: second.lost, stopped: second.stopped };
+            }
+            reportBulk(outcome, false);
+        } catch (error) {
+            alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)));
+        } finally {
+            bulkBusy = false;
+            clearSelection();
         }
-        clearSelection();
     }
 
     async function bulkTrash() {
+        if (bulkBusy) return;
         const targets = selectedEntries();
         if (targets.length === 0) return;
         if (!await alertConfirm(language.trashSelectedConfirm(targets.length))) return;
-        for (const e of targets) {
-            if (e.archived) trashDeactivatedCharacter(e.chaId);
-            else await removeChar(e.chaId, e.name, 'normal', { skipConfirm: true });
+        bulkBusy = true;
+        try {
+            // Already deactivated: the trash is only a marker on the stub.
+            let marked = 0;
+            for (const e of targets) {
+                if (e.archived && trashDeactivatedCharacter(e.chaId)) marked++;
+            }
+            const live = targets.filter((e) => !e.archived).map((e) => e.chaId);
+            const outcome = live.length > 0
+                ? await archiveCharacters(live, { trash: true })
+                : { done: 0, failed: [], lost: [], stopped: false };
+            reportBulk(outcome, true, marked);
+        } catch (error) {
+            alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)));
+        } finally {
+            bulkBusy = false;
+            clearSelection();
         }
-        clearSelection();
     }
 </script>
 
@@ -327,6 +364,40 @@
     <ShDropdownMenuItem onSelect={() => commitOrder(moveTopLevelEntry(DBState.db.characterOrder, f.id, 1))}><span>{language.moveDown}</span></ShDropdownMenuItem>
     <ShDropdownMenuSeparator />
     <ShDropdownMenuItem variant="destructive" onSelect={() => deleteFolder(f)}><TrashIcon /><span>{language.remove}</span></ShDropdownMenuItem>
+{/snippet}
+
+{#snippet gridTiles(items: ManagerEntry[])}
+    <div class="grid {gridCompact ? 'gap-1.5 grid-cols-[repeat(auto-fill,minmax(3.5rem,1fr))]' : 'gap-3 grid-cols-[repeat(auto-fill,minmax(5.5rem,1fr))]'}">
+        {#each items as entry (entry.chaId)}
+            <button
+                type="button"
+                class="flex flex-col items-center gap-1 rounded-md text-textcolor transition-colors {gridCompact ? 'p-0.5' : 'p-1.5'} {activeChaId === entry.chaId ? 'bg-selected' : 'risu-interactive-surface'}"
+                class:opacity-60={entry.archived}
+                title={entry.name}
+                onclick={() => open(entry)}
+            >
+                <div class="relative" class:grayscale={entry.archived}>
+                    {#await getCharImage(entry.image, 'plain')}
+                        <div class="{gridCompact ? 'h-14 w-14' : 'h-16 w-16'} bg-skin-border" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}></div>
+                    {:then src}
+                        <img src={src || '/none.webp'} alt="" class="{gridCompact ? 'h-14 w-14' : 'h-16 w-16'} object-cover object-top bg-skin-border" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons} />
+                    {/await}
+                    {#if entry.archived}
+                        <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}>
+                            <ArchiveIcon size={18} class="text-white/90" />
+                        </div>
+                    {:else if entry.hidden}
+                        <div class="pointer-events-none absolute -right-1 -bottom-1 rounded-full bg-darkbg border border-darkborderc p-0.5 text-textcolor2">
+                            <EyeOffIcon size={11} />
+                        </div>
+                    {/if}
+                </div>
+                {#if !gridCompact}
+                    <span class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
+                {/if}
+            </button>
+        {/each}
+    </div>
 {/snippet}
 
 {#snippet body()}
@@ -397,48 +468,49 @@
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkHidden(true)}><EyeOffIcon />{language.hideFromSidebar}</ShButton>
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkHidden(false)}><EyeIcon />{language.showInSidebar}</ShButton>
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={bulkMove}><FolderIcon />{language.folderMoveTo}</ShButton>
-                <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={bulkDeactivate}><ArchiveIcon />{language.deactivateCharacter}</ShButton>
-                <ShButton variant="destructive" size="xs" disabled={selectedIds.size === 0} onclick={bulkTrash}><TrashIcon />{language.trash}</ShButton>
+                <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0 || bulkBusy} onclick={bulkDeactivate}><ArchiveIcon />{language.deactivateCharacter}</ShButton>
+                <ShButton variant="destructive" size="xs" disabled={selectedIds.size === 0 || bulkBusy} onclick={bulkTrash}><TrashIcon />{language.trash}</ShButton>
                 <ShButton variant="outline" size="xs" onclick={clearSelection}>{language.clearSelection}</ShButton>
             </div>
         {/if}
 
         {#if tab === 2}
         <div class="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
-            {#if gridList.length === 0}
+            {#if gridList.length === 0 && gridSections.length === 0}
                 <div class="py-8 text-center text-sm text-textcolor2">{language.noCharactersFound}</div>
             {:else}
-                <div class="grid {gridCompact ? 'gap-1.5 grid-cols-[repeat(auto-fill,minmax(3.5rem,1fr))]' : 'gap-3 grid-cols-[repeat(auto-fill,minmax(5.5rem,1fr))]'}">
-                    {#each incremental.slice(gridList) as entry (entry.chaId)}
-                        <button
-                            type="button"
-                            class="flex flex-col items-center gap-1 rounded-md text-textcolor transition-colors {gridCompact ? 'p-0.5' : 'p-1.5'} {activeChaId === entry.chaId ? 'bg-selected' : 'risu-interactive-surface'}"
-                            class:opacity-60={entry.archived}
-                            title={entry.name}
-                            onclick={() => open(entry)}
-                        >
-                            <div class="relative" class:grayscale={entry.archived}>
-                                {#await getCharImage(entry.image, 'plain')}
-                                    <div class="{gridCompact ? 'h-14 w-14' : 'h-16 w-16'} bg-skin-border" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}></div>
-                                {:then src}
-                                    <img src={src || '/none.webp'} alt="" class="{gridCompact ? 'h-14 w-14' : 'h-16 w-16'} object-cover object-top bg-skin-border" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons} />
-                                {/await}
-                                {#if entry.archived}
-                                    <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}>
-                                        <ArchiveIcon size={18} class="text-white/90" />
-                                    </div>
-                                {:else if entry.hidden}
-                                    <div class="pointer-events-none absolute -right-1 -bottom-1 rounded-full bg-darkbg border border-darkborderc p-0.5 text-textcolor2">
-                                        <EyeOffIcon size={11} />
-                                    </div>
+                {#if sort === 'order'}
+                    <div class="flex flex-col gap-3">
+                        {#each gridSections as section (section.key)}
+                            {#if section.items.length === 0 ? section.start <= gridShown : section.start < gridShown}
+                                {@const shown = section.items.slice(0, gridShown - section.start)}
+                                {#if section.folder}
+                                    {@const f = section.folder}
+                                    {@const FolderGlyph = (folderDisplayMode(f) === 'icon' ? folderIconComponent(f.nodeOnlyIcon) : undefined) ?? FolderIcon}
+                                    <section class="rounded-md border border-darkborderc">
+                                        <div class="flex items-center gap-2 px-2 py-2 text-textcolor">
+                                            <span class="shrink-0 h-4 w-4 rounded-sm border border-darkborderc {FOLDER_COLOR_CLASS[f.color] ?? 'bg-bgcolor'}"></span>
+                                            <FolderGlyph size={16} class="shrink-0 text-textcolor2"/>
+                                            <span class="truncate grow text-sm font-medium">{f.name}</span>
+                                            <span class="text-xs text-textcolor2">{section.items.length}{section.items.length !== f.data.length ? ` / ${f.data.length}` : ''}</span>
+                                        </div>
+                                        <div class="px-2 pb-2">
+                                            {#if section.items.length === 0}
+                                                <div class="text-xs text-textcolor2 text-center py-1">{language.none}</div>
+                                            {:else}
+                                                {@render gridTiles(shown)}
+                                            {/if}
+                                        </div>
+                                    </section>
+                                {:else}
+                                    {@render gridTiles(shown)}
                                 {/if}
-                            </div>
-                            {#if !gridCompact}
-                                <span class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
                             {/if}
-                        </button>
-                    {/each}
-                </div>
+                        {/each}
+                    </div>
+                {:else}
+                    {@render gridTiles(incremental.slice(gridList))}
+                {/if}
                 {#if incremental.hasMore(gridList.length)}
                     <div class="h-1" use:incremental.observeSentinel={gridList.length}></div>
                 {/if}

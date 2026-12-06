@@ -19,7 +19,7 @@ beforeAll(async () => {
         personas: [{ id: 'p', name: 'p', personaPrompt: '', icon: '' }],
         modules: [{ id: 'm1', name: 'Pack', assets: [['a.png', 'assets/a', 'png']] }],
     }
-    seedBin = encodeBackup([{
+    seedBin = encodeBackup([{ name: 'x', data: Buffer.from('fixture-x') }, { name: 'a', data: Buffer.from('fixture-a') }, {
         name: 'database.risudat',
         data: Buffer.from(utils.encodeRisuSaveLegacy(db)),
     }])

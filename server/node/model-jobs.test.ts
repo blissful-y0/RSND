@@ -1,13 +1,15 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import http from 'node:http'
+import net from 'node:net'
 import express from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import pkg from './model-jobs.cjs'
 
-const { createModelJobs } = pkg as {
+const { createModelJobs, requestUpstreamStream } = pkg as {
     createModelJobs: (opts: { saveDir: string; logger?: unknown }) => any
+    requestUpstreamStream: (targetUrl: string, arg: any) => Promise<{ status: number; body: http.IncomingMessage }>
 }
 
 const AUTH_TOKEN = 'test-token'
@@ -581,16 +583,16 @@ describe('model-jobs rotation', () => {
 
     function seedTerminal(
         saveDir: string,
-        rows: { id: string; claimed: number; endedAt: number; kind?: string }[],
+        rows: { id: string; claimed: number; endedAt: number; kind?: string; status?: string }[],
     ) {
         const raw = require('better-sqlite3')
         const db = new raw(path.join(saveDir, 'model-jobs.db'))
         const stmt = db.prepare(`
             INSERT INTO model_jobs (id, chat_id, kind, streaming, status, created_at, ended_at, bytes, claimed)
-            VALUES (?, ?, ?, 0, 'done', ?, ?, 0, ?)
+            VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?)
         `)
         for (const row of rows) {
-            stmt.run(row.id, `chat-${row.id}`, row.kind ?? 'main', row.endedAt - 1000, row.endedAt, row.claimed)
+            stmt.run(row.id, `chat-${row.id}`, row.kind ?? 'main', row.status ?? 'done', row.endedAt - 1000, row.endedAt, row.claimed)
         }
         db.close()
     }
@@ -629,6 +631,48 @@ describe('model-jobs rotation', () => {
         fs.rmSync(dir, { recursive: true, force: true })
     })
 
+    it('age expiry deletes unclaimed aborted MAIN jobs — the user stopped them', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-rot-'))
+        const store = createModelJobs({ saveDir: dir })
+        const old = Date.now() - 8 * DAY
+        seedTerminal(dir, [
+            { id: 'old-aborted', claimed: 0, endedAt: old, status: 'aborted' },
+            { id: 'old-failed', claimed: 0, endedAt: old, status: 'failed' },
+            { id: 'fresh-aborted', claimed: 0, endedAt: Date.now(), status: 'aborted' },
+        ])
+        store.cleanupTerminalJobs()
+        expect(store.getJob('old-aborted')).toBeNull()
+        expect(store.getJob('old-failed')).not.toBeNull()
+        expect(store.getJob('fresh-aborted')).not.toBeNull()
+        store.close()
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    it('overflow eviction removes unclaimed aborted jobs before unclaimed done ones', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-rot-'))
+        const store = createModelJobs({ saveDir: dir })
+        const now = Date.now()
+        const rows: { id: string; claimed: number; endedAt: number; status?: string }[] = []
+        // Aborted rows are the newest: without the fix the keep order (unclaimed
+        // main first, then newest) evicts the oldest done rows instead.
+        for (let i = 0; i < 40; i++) rows.push({ id: `done-${i}`, claimed: 0, endedAt: now - 100_000 - i * 1000 })
+        for (let i = 0; i < 20; i++) rows.push({ id: `aborted-${i}`, claimed: 0, endedAt: now - i * 1000, status: 'aborted' })
+        seedTerminal(dir, rows)
+        store.cleanupTerminalJobs()
+        // 60 terminal jobs, cap 50 → 10 evicted, all of them aborted.
+        for (let i = 0; i < 40; i++) {
+            expect(store.getJob(`done-${i}`), `done-${i}`).not.toBeNull()
+        }
+        for (let i = 0; i < 10; i++) {
+            expect(store.getJob(`aborted-${i}`), `aborted-${i}`).not.toBeNull()
+        }
+        for (let i = 10; i < 20; i++) {
+            expect(store.getJob(`aborted-${i}`), `aborted-${i}`).toBeNull()
+        }
+        store.close()
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
     it('overflow eviction removes claimed jobs before unclaimed ones', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-rot-'))
         const store = createModelJobs({ saveDir: dir })
@@ -653,5 +697,42 @@ describe('model-jobs rotation', () => {
         }
         store.close()
         fs.rmSync(dir, { recursive: true, force: true })
+    })
+})
+
+// PR #95: Node 24's global agent turns on TCP keepalive with a 1s idle and
+// 1s probe interval; a middlebox that stops answering probes while the model
+// is still thinking kills the socket with ETIMEDOUT (~38s) long before the
+// request timeout. The upstream socket must have keepalive turned off before
+// the response starts.
+describe('model-jobs upstream socket', () => {
+    it('disables TCP keepalive on the upstream socket while waiting for headers', async () => {
+        const calls: { socket: net.Socket; enable: boolean | undefined }[] = []
+        const original = net.Socket.prototype.setKeepAlive
+        const spy = vi.spyOn(net.Socket.prototype, 'setKeepAlive').mockImplementation(function (this: net.Socket, enable?: boolean, delay?: number) {
+            calls.push({ socket: this, enable })
+            return original.call(this, enable, delay)
+        })
+        let disabledBeforeHeaders = false
+        const upstream = http.createServer((req, res) => {
+            const clientPort = req.socket.remotePort
+            const clientCalls = calls.filter((c) => c.socket.localPort === clientPort)
+            disabledBeforeHeaders = clientCalls.length > 0 && clientCalls[clientCalls.length - 1].enable === false
+            res.end('ok')
+        })
+        const port = await listen(upstream)
+        try {
+            const result = await requestUpstreamStream(`http://127.0.0.1:${port}/`, {
+                method: 'GET',
+                headers: {},
+                timeoutMs: 5_000,
+            })
+            result.body.resume()
+            expect(result.status).toBe(200)
+            expect(disabledBeforeHeaders).toBe(true)
+        } finally {
+            spy.mockRestore()
+            await new Promise((r) => upstream.close(r))
+        }
     })
 })

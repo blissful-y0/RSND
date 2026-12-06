@@ -3,13 +3,13 @@
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
 
     import { DBState } from 'src/ts/stores.svelte';
-    import Button from "src/lib/UI/GUI/Button.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import ShDropdownMenuItem from "src/lib/UI/GUI/ShDropdownMenuItem.svelte";
     import FolderedList, { type FolderedItemPlacement } from "src/lib/UI/FolderedList.svelte";
     import ModuleMenu from "src/lib/Setting/Pages/Module/ModuleMenu.svelte";
     import { exportModule, exportModuleLegacy, hydrateModuleAssets, importModule, refreshModules, type RisuModule } from "src/ts/process/modules";
-    import { SquarePen, Globe, Share2Icon, PlusIcon, HardDriveUpload, Waypoints } from "@lucide/svelte";
+    import { SquarePen, Globe, Share2Icon, PlusIcon, HardDriveUpload, Waypoints, CloudDownload } from "@lucide/svelte";
+    import { protonImportDialogOpen } from "src/ts/proton/protonImport";
     import { v4 } from "uuid";
     import { tooltip } from "src/ts/gui/tooltip";
     import { alertConfirm, alertError, alertSelect, notifySuccess } from "src/ts/alert";
@@ -104,6 +104,7 @@
                 mode = 1
             }}><PlusIcon />{language.createModule}</ShButton>
             <ShButton size="sm" variant="outline" onclick={() => importModule()}><HardDriveUpload />{language.importModule}</ShButton>
+            <ShButton size="sm" variant="outline" onclick={() => protonImportDialogOpen.set(true)} title={language.protonImport} aria-label={language.protonImport}><CloudDownload /></ShButton>
             <ShButton size="sm" variant="outline" onclick={() => importMCPModule()} title="MCP"><Waypoints /></ShButton>
         {/snippet}
         {#snippet itemContent(index)}
@@ -137,22 +138,22 @@
 {:else if mode === 1}
     <SettingPage title={language.createModule}>
     <ModuleMenu bind:currentModule={tempModule}/>
-    <Button className="mt-6" onclick={() => {
+    <ShButton variant="primary" className="mt-6 w-full" onclick={() => {
         DBState.db.modules.push(tempModule)
         notifySuccess(language.moduleCreated)
         mode = 0
-    }}>{language.createModule}</Button>
+    }}>{language.createModule}</ShButton>
     </SettingPage>
 {:else if mode === 2}
     <SettingPage title={language.editModule}>
     <ModuleMenu bind:currentModule={tempModule}/>
     {#if tempModule.name !== ''}
-        <Button className="mt-6" onclick={() => {
+        <ShButton variant="primary" className="mt-6 w-full" onclick={() => {
             DBState.db.modules[editModuleIndex] = tempModule
             notifySuccess(language.moduleUpdated)
             mode = 0
-        }}>{language.editModule}</Button>
-        <Button className="mt-2" disabled={converting} onclick={async () => {
+        }}>{language.editModule}</ShButton>
+        <ShButton variant="outline" className="mt-2 w-full" disabled={converting} onclick={async () => {
             if(converting){
                 return
             }
@@ -170,7 +171,7 @@
             } finally {
                 converting = false
             }
-        }}>{language.convertToCharacter}</Button>
+        }}>{language.convertToCharacter}</ShButton>
     {/if}
     </SettingPage>
 {/if}

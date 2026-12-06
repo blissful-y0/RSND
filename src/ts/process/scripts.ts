@@ -2,7 +2,7 @@ import { get } from "svelte/store";
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { type character, type customscript, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
 import { downloadFile, loadAssetManifestItems } from "../globalApi.svelte";
-import { alertError, notifySuccess } from "../alert";
+import { alertConfirm, alertError, notifySuccess } from "../alert";
 import { language } from "src/lang";
 import { selectSingleFile } from "../util";
 import { assetRegex, type CbsConditions, risuChatParser as risuChatParserOrg, type simpleCharacterArgument } from "../parser/parser.svelte";
@@ -37,6 +37,15 @@ export function exportRegex(s?:customscript[]){
     }), 'utf-8')
     downloadFile(`regexscript_export.json`,data)
     notifySuccess(language.successExport)
+}
+
+// Asks once before a whole regex list is cleared; false for an empty list.
+export async function confirmDeleteAllRegex(scripts?:customscript[]):Promise<boolean>{
+    const count = scripts?.length ?? 0
+    if(count === 0){
+        return false
+    }
+    return alertConfirm(language.regexDeleteAllConfirm(count))
 }
 
 export async function importRegex(o?:customscript[]):Promise<customscript[]>{
@@ -376,8 +385,10 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
             assetNames.push(...items.map((item) => item[0]))
         }
 
-        const processer = new HypaProcesser()
-        await processer.addText(assetNames)
+        // The embedding index over every asset name is built only when a tag
+        // actually needs a fuzzy match — building it for each reply (asset
+        // tags or not) stalled replies on phones over a remote link.
+        let processer: HypaProcesser | null = null
         const matches = data.matchAll(assetRegex)
 
         for(const match of matches){
@@ -389,8 +400,19 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                     data = data.replaceAll(match[0], `{{${type}::${bestMatchCache.get(cacheKey)}}}`)
                 }
                 else if(!assetNames.includes(assetName)){
-                    const searched = await processer.similaritySearch(assetName)
-                    const bestMatch = searched[0]
+                    let bestMatch: string | undefined
+                    try {
+                        if(!processer){
+                            processer = new HypaProcesser()
+                            await processer.addText(assetNames)
+                        }
+                        bestMatch = (await processer.similaritySearch(assetName))[0]
+                    } catch (error) {
+                        // Embedding unavailable (model load / WebGPU / network):
+                        // keep the tag as written rather than block the reply.
+                        console.warn('[DynamicAssets] fuzzy match failed; leaving the tag as is', error)
+                        break
+                    }
                     if(bestMatch){
                         data = data.replaceAll(match[0], `{{${type}::${bestMatch}}}`)
                         bestMatchCache.set(cacheKey, bestMatch)

@@ -9,6 +9,7 @@ import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
+import type { PatchServerTimings } from "./saveMetrics"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -16,6 +17,79 @@ const AUTH_FETCH_TRANSIENT_JITTER_MIN = 0.5
 const AUTH_FETCH_TRANSIENT_JITTER_MAX = 1.5
 const AUTH_FETCH_TRANSIENT_STATUS = new Set([502, 503, 504])
 const FIRST_BYTE_TIMEOUT_MS = 30_000
+const RISU_ACCOUNT_REQUEST_TIMEOUT_MS = 30_000
+// Every storage call waits for the shared authentication (test_auth,
+// password hashing, login, token refresh, session cookie), so one of those
+// requests that never answers (dropped phone link) would hold up the whole
+// app, boot included. Each is cut off after this long, headers and body;
+// only the password prompt waits for the user without a limit.
+const AUTH_REQUEST_TIMEOUT_MS = 30_000
+// The autosave requests (chat bodies, patch, full write, and the reads of a
+// rebase). The save loop runs one save at a time, so one of them that never
+// answers (dropped phone link) would stop every later save (#114). Each is
+// cut off when its response headers have not arrived within the base time
+// plus an allowance for uploading the body, or when its body stops arriving
+// for SAVE_BODY_IDLE_MS. fetch reports no upload progress, so the allowance
+// assumes a slow link; the server's own request timeout (Node's 300 s)
+// already ends any longer upload. The base also covers the server's storage
+// queue, where a database optimize or restore can sit ahead of the save.
+// A live download of a large database.bin is not cut off however long it
+// takes, as long as data keeps coming.
+const SAVE_RESPONSE_BASE_MS = 120_000
+const SAVE_UPLOAD_MIN_BYTES_PER_SECOND = 16 * 1024
+const SAVE_UPLOAD_ALLOWANCE_MAX_MS = 300_000
+const SAVE_BODY_IDLE_MS = 60_000
+
+export function saveResponseDeadlineMs(uploadBytes: number): number {
+    const allowance = Math.ceil(uploadBytes / SAVE_UPLOAD_MIN_BYTES_PER_SECOND * 1000)
+    return SAVE_RESPONSE_BASE_MS + Math.min(SAVE_UPLOAD_ALLOWANCE_MAX_MS, allowance)
+}
+
+/** A request cut off for getting no answer in time (a save deadline or an auth request). */
+export function isRequestTimeout(error: unknown): boolean {
+    return (error instanceof DOMException || error instanceof Error) && error.name === 'TimeoutError'
+}
+
+/**
+ * The same response with its body read through an idle watchdog: a read that
+ * gets no data for idleMs fails, and abort() ends the request. The watchdog
+ * fails the stream itself, since a fetch that ignores the abort never rejects
+ * read().
+ */
+function withBodyIdleTimeout(response: Response, idleMs: number, abort: () => void, label: string): Response {
+    const source = response.body
+    if (!source) return response
+    const reader = source.getReader()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const idle = new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    reject(new DOMException(`No response data for ${idleMs}ms: ${label}`, 'TimeoutError'))
+                }, idleMs)
+            })
+            try {
+                const chunk = await Promise.race([reader.read(), idle])
+                if (chunk.done) controller.close()
+                else controller.enqueue(chunk.value)
+            } catch (error) {
+                abort()
+                reader.cancel(error).catch(() => {})
+                controller.error(error)
+            } finally {
+                clearTimeout(timer)
+            }
+        },
+        cancel(reason) {
+            clearTimeout(timer)
+            abort()
+            return reader.cancel(reason)
+        },
+    // Pulled only while the caller reads: a body nobody reads (a chat save
+    // answered 200) is not watched.
+    }, { highWaterMark: 0 })
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+}
 
 export type StorageFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
@@ -29,6 +103,25 @@ export interface AuthFetchRetryOptions {
 }
 
 const defaultStorageFetch: StorageFetch = (input, init) => fetch(input, init)
+
+/** fetch, then read the response, both within AUTH_REQUEST_TIMEOUT_MS. */
+async function authRequest<T>(input: string, init: RequestInit, read: (response: Response) => Promise<T>): Promise<T> {
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // Raced as well as aborted, like risuAccountRequest.
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+            controller.abort()
+            reject(new DOMException(`No answer within ${AUTH_REQUEST_TIMEOUT_MS}ms: ${input}`, 'TimeoutError'))
+        }, AUTH_REQUEST_TIMEOUT_MS)
+    })
+    timeout.catch(() => {})
+    try {
+        return await Promise.race([fetch(input, { ...init, signal: controller.signal }).then(read), timeout])
+    } finally {
+        clearTimeout(timer)
+    }
+}
 const defaultAuthFetchRetryOptions: AuthFetchRetryOptions = {
     maxRetries: AUTH_FETCH_TRANSIENT_MAX_RETRIES,
     baseDelayMs: AUTH_FETCH_TRANSIENT_BASE_DELAY_MS,
@@ -53,6 +146,11 @@ if (typeof window !== 'undefined') {
 }
 function isUserActive(): boolean {
     return Date.now() - lastUserGestureAt < USER_GESTURE_WINDOW_MS
+}
+
+const WRITER_SESSION_ID_KEY = 'risu-writer-session-id'
+function mintWriterSessionId(): string {
+    return crypto?.randomUUID?.() ?? (Date.now().toString(36) + Math.random().toString(36).slice(2))
 }
 
 // Custom error class for database conflict detection
@@ -112,6 +210,8 @@ export interface PatchItemResult {
     /** `code` / `error` of a 409 body, for logging which guard rejected the patch. */
     conflictCode?: string
     conflictError?: string
+    /** Server stage timings on success (older servers omit them). */
+    serverTimings?: PatchServerTimings
 }
 
 /** Hash fields a 409 or a full-write response may carry; null when absent. */
@@ -161,6 +261,62 @@ export interface SettingsBackupEstimate {
     moduleAssets: { count: number, bytes: number, moduleCount: number }
 }
 
+/** Server-side RisuAI account import (server/node/risu-account-import.cjs). */
+export type RisuAccountImportState =
+    'idle' | 'preparing' | 'ready' | 'downloading' | 'paused' | 'needs-login' | 'downloaded' | 'applying'
+
+export interface RisuAccountImportSummary {
+    accountId: string
+    characters: number
+    chats: number
+    assets: number
+    assetsStaged: number
+    cold: number
+    coldStaged: number
+    skipped: number
+    unresolvedRemotes: number
+    /** Blocks of the account database that could not be read (left out). */
+    damaged: number
+    damagedNames: string[]
+    estimatedSeconds: number
+}
+
+export interface RisuAccountImportStep {
+    done: number
+    total: number
+    bytes?: number
+}
+
+export interface RisuAccountImportStatus {
+    state: RisuAccountImportState
+    /** Set from the user's confirmation until the import is applied or cancelled; the app shows only the import screen. */
+    blocking: boolean
+    error: { message: string, code: string | null } | null
+    accountId: string | null
+    summary: RisuAccountImportSummary | null
+    /** The account check (database, remote characters). */
+    progress: { phase: 'database' | 'remotes', done: number, total: number | null, bytes: number } | null
+    phase: 'cold' | 'assets' | 'apply' | null
+    /** apply counts bytes. */
+    steps: { cold: RisuAccountImportStep, assets: RisuAccountImportStep, apply: RisuAccountImportStep | null } | null
+    remainingSeconds: number | null
+    missingCount: number
+    missing: { kind: 'asset' | 'cold', key: string, status: number, reason: 'not-found' | 'unreadable' }[]
+    result: { missing: number, assetsRestored?: number, coldStorageFailed?: number, pluginStorageColdFailed?: number } | null
+    /** Files already downloaded by a started import the server lost its plan for (after a restart). */
+    staged: { files: number, total: number | null } | null
+}
+
+export class RisuAccountImportError extends Error {
+    code: string | null
+    status: number
+    constructor(message: string, code: string | null, status: number) {
+        super(message)
+        this.code = code
+        this.status = status
+    }
+}
+
 export type AssetManifestTuple = [string, string] | [string, string, string]
 
 export type AssetNameResolution = { resolved: Record<string, string>; fuzzy: string[] }
@@ -198,12 +354,11 @@ export class NodeStorage{
     // mid-session). Still per-tab: a genuinely new tab gets a new id, and
     // same-device multi-tab is handled by the BroadcastChannel lock.
     private static sessionId: string = (() => {
-        const KEY = 'risu-writer-session-id'
-        const minted = crypto?.randomUUID?.() ?? (Date.now().toString(36) + Math.random().toString(36).slice(2))
+        const minted = mintWriterSessionId()
         try {
-            const stored = sessionStorage.getItem(KEY)
+            const stored = sessionStorage.getItem(WRITER_SESSION_ID_KEY)
             if (stored) return stored
-            sessionStorage.setItem(KEY, minted)
+            sessionStorage.setItem(WRITER_SESSION_ID_KEY, minted)
         } catch { /* storage unavailable (rare privacy modes) — per-load id */ }
         return minted
     })()
@@ -246,19 +401,19 @@ export class NodeStorage{
 
     private async _doInitSession() {
         try {
-            const res = await fetch('/api/session', {
+            const ok = await authRequest('/api/session', {
                 method: 'POST',
                 headers: {
                     'risu-auth': await this.createAuth(),
                     'x-session-id': NodeStorage.sessionId,
                 },
-            })
-            if (res.ok) {
+            }, async (res) => res.ok)
+            if (ok) {
                 NodeStorage.sessionInitialized = true
             }
             // Non-ok (400/401/500): will retry on next checkAuth() call.
         } catch {
-            // Network error: will retry on next checkAuth() call.
+            // Network error or no answer in time: will retry on next checkAuth() call.
         } finally {
             NodeStorage.sessionPending = null
         }
@@ -272,12 +427,11 @@ export class NodeStorage{
     }
 
     private async _doRefreshToken(): Promise<string> {
-        const res = await fetch('/api/token/refresh', {
+        const data = await authRequest('/api/token/refresh', {
             method: 'POST',
             headers: { 'risu-auth': this.cachedJwt?.token ?? '' }
-        })
-        if (res.ok) {
-            const data = await res.json()
+        }, async (res) => res.ok ? await res.json() : null)
+        if (data) {
             this.cachedJwt = { token: data.token, expiresAt: Date.now() + 5 * 60 * 1000 }
             return data.token
         }
@@ -285,32 +439,28 @@ export class NodeStorage{
     }
 
     private async loginWithPassword(password: string) {
-        const response = await fetch('/api/login', {
+        const { status, data } = await authRequest('/api/login', {
             method: "POST",
             body: JSON.stringify({ password }),
             headers: {
                 'content-type': 'application/json'
             }
-        })
+        }, async (response) => ({
+            status: response.status,
+            // A success must carry JSON; an error body is optional.
+            data: response.ok ? await response.json() : await response.json().catch(() => null),
+        }))
 
-        if(response.status === 429){
+        if(status === 429){
             notifyError(`Too many attempts. Please wait and try again later.`)
             await waitAlert()
             throw new Error('Too many login attempts')
         }
 
-        if(response.status < 200 || response.status >= 300){
-            let message = 'Node login failed'
-            try {
-                const data = await response.json()
-                message = data.error ?? message
-            } catch {
-                // noop
-            }
-            throw new Error(message)
+        if(status < 200 || status >= 300){
+            throw new Error(data?.error ?? 'Node login failed')
         }
 
-        const data = await response.json()
         if (data.token) {
             this.cachedJwt = { token: data.token, expiresAt: Date.now() + 5 * 60 * 1000 }
         }
@@ -438,6 +588,28 @@ export class NodeStorage{
         }
     }
 
+    /** authFetch for an autosave request, with the deadlines at SAVE_RESPONSE_BASE_MS. */
+    private async authFetchForSave(input: string, init: RequestInit, uploadBytes: number): Promise<Response> {
+        const controller = new AbortController()
+        const deadlineMs = saveResponseDeadlineMs(uploadBytes)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        // Raced as well as aborted: the auth and session pre-flight inside
+        // authFetch use their own fetches, which do not carry this signal.
+        const timeout = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+                controller.abort()
+                reject(new DOMException(`No response within ${deadlineMs}ms: ${input}`, 'TimeoutError'))
+            }, deadlineMs)
+        })
+        let response: Response
+        try {
+            response = await Promise.race([this.authFetch(input, { ...init, signal: controller.signal }), timeout])
+        } finally {
+            clearTimeout(timer)
+        }
+        return withBodyIdleTimeout(response, SAVE_BODY_IDLE_MS, () => controller.abort(), input)
+    }
+
     private async authFetchOnce(input: RequestInfo | URL, init: RequestInit = {}, retry = true) {
         await this.checkAuth()
         const headers = new Headers(init.headers)
@@ -451,7 +623,12 @@ export class NodeStorage{
         })
 
         if (response.status === 423) {
-            window.dispatchEvent(new CustomEvent('risu-session-deactivated'))
+            // ACCOUNT_IMPORT_ACTIVE: a RisuAI account import blocks every write.
+            let code: string | null = null
+            try {
+                code = (await response.clone().json())?.code ?? null
+            } catch { /* no JSON body */ }
+            window.dispatchEvent(new CustomEvent('risu-session-deactivated', { detail: { code } }))
         }
 
         if(retry && await this.shouldRetryAuth(response)){
@@ -468,7 +645,10 @@ export class NodeStorage{
         try {
             const data = await response.clone().json()
             return typeof data?.error === 'string' ? data.error : undefined
-        } catch {
+        } catch (error) {
+            // A save request whose error body stopped arriving: report that,
+            // not an error without detail (see SAVE_RESPONSE_BASE_MS).
+            if (isRequestTimeout(error)) throw error
             return undefined
         }
     }
@@ -493,7 +673,8 @@ export class NodeStorage{
         )
     }
 
-    async setItem(key:string, value:Uint8Array, etag?:string) {
+    /** saveDeadline: an autosave write, cut off like the other save requests (SAVE_RESPONSE_BASE_MS). */
+    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean }) {
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
@@ -501,11 +682,14 @@ export class NodeStorage{
         if (etag) {
             headers['x-if-match'] = etag
         }
-        const da = await this.authFetch('/api/write', {
+        const init: RequestInit = {
             method: "POST",
             body: value as any,
             headers
-        })
+        }
+        const da = options?.saveDeadline
+            ? await this.authFetchForSave('/api/write', init, value.byteLength)
+            : await this.authFetch('/api/write', init)
         if(da.status === 409){
             const data = await da.json()
             throw new ConflictError(data.error, data.currentEtag, typeof data.code === 'string' ? data.code : undefined)
@@ -532,23 +716,29 @@ export class NodeStorage{
         this._lastDbWriteDiagnostics = null
         return diagnostics
     }
-    async getItem(key:string):Promise<Buffer> {
+    /** saveDeadline: a read of the autosave cycle, cut off like the save requests (SAVE_RESPONSE_BASE_MS). */
+    async getItem(key:string, options?: { saveDeadline?: boolean }):Promise<Buffer> {
         const headers: Record<string, string> = {
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
         }
 
-        const da = await this.authFetch('/api/read', { method: "GET", headers })
+        const init: RequestInit = { method: "GET", headers }
+        const da = options?.saveDeadline
+            ? await this.authFetchForSave('/api/read', init, 0)
+            : await this.authFetch('/api/read', init)
         if(da.status < 200 || da.status >= 300){
             throw await this.storageRequestError('getItem', da)
         }
 
-        // Capture ETag for database.bin
+        const data = Buffer.from(await da.arrayBuffer())
+
+        // Capture ETag for database.bin, only once its data has arrived: a
+        // read that fails midway must leave the revision this client holds.
         const etag = da.headers.get('x-db-etag')
         if (etag) {
             this._lastDbEtag = etag
         }
 
-        const data = Buffer.from(await da.arrayBuffer())
         if (data.length === 0){
             return null
         }
@@ -590,18 +780,34 @@ export class NodeStorage{
         }
     }
 
+    // Boot fires several storage calls at once. Without sharing one check,
+    // each sent its own test_auth and, on an unset or wrong password, each
+    // opened its own password prompt.
+    private authPending: Promise<void> | null = null
+
     private async checkAuth(){
+        if(!this.authChecked){
+            this.authPending ??= this.runAuthCheck().finally(() => {
+                this.authPending = null
+            })
+            await this.authPending
+            return
+        }
+        await this.initSession()
+    }
+
+    private async runAuthCheck(){
 
         if(!this.authChecked){
-            const data = await (await fetch('/api/test_auth',{
+            const data = await authRequest('/api/test_auth',{
                 headers: {
                     'risu-auth': this.cachedJwt?.token ?? ''
                 }
-            })).json()
+            }, (res) => res.json())
 
             if(data.status === 'unset'){
-                const input = await digestPassword(await alertInput(language.setNodePassword))
-                const response = await fetch('/api/set_password',{
+                const input = await digestPassword(await alertInput(language.setNodePassword, undefined, undefined, { hideText: true }))
+                const status = await authRequest('/api/set_password',{
                     method: "POST",
                     body:JSON.stringify({
                         password: input 
@@ -609,9 +815,9 @@ export class NodeStorage{
                     headers: {
                         'content-type': 'application/json'
                     }
-                })
+                }, async (res) => res.status)
 
-                if(response.status < 200 || response.status >= 300){
+                if(status < 200 || status >= 300){
                     throw new Error('Failed to set node password')
                 }
 
@@ -620,7 +826,7 @@ export class NodeStorage{
                 return
             }
             else if(data.status === 'incorrect'){
-                const input = await digestPassword(await alertInput(language.inputNodePassword))
+                const input = await digestPassword(await alertInput(language.inputNodePassword, undefined, undefined, { hideText: true }))
                 await this.loginWithPassword(input)
                 await this.initSession()
                 return
@@ -656,15 +862,46 @@ export class NodeStorage{
         }
     }
 
+    /** Hands the write lock to this tab's NEXT page load; the caller reloads
+     *  right after. The reload boots with a new id that already holds the
+     *  lock, while this page keeps its old id, so its outdated copy stays
+     *  locked out. False when the server did not take the claim: the reload
+     *  then takes the lock with its first action as before. */
+    async claimWriterLock(): Promise<boolean> {
+        const nextId = mintWriterSessionId()
+        let claimed = false
+        try {
+            claimed = await authRequest('/api/session/claim', {
+                method: 'POST',
+                headers: {
+                    'risu-auth': await this.createAuth(),
+                    'x-session-id': nextId,
+                },
+            }, async (res) => res.ok)
+        } catch {
+            return false
+        }
+        // Stored only once the server took it, with nothing awaited before
+        // the caller's reload: a page booted from this tab's storage earlier
+        // (a duplicated tab) must not come up as the writer with an older
+        // copy. Without storage the reload mints its own id; it boots after
+        // the claim, so its first action takes over.
+        if (claimed) {
+            try { sessionStorage.setItem(WRITER_SESSION_ID_KEY, nextId) } catch { /* see above */ }
+        }
+        return claimed
+    }
+
     async patchItem(key: string, patchData: { patch: any[], expectedHash: string }): Promise<PatchItemResult> {
-        const da = await this.authFetch('/api/patch', {
+        const body = JSON.stringify(patchData)
+        const da = await this.authFetchForSave('/api/patch', {
             method: "POST",
-            body: JSON.stringify(patchData),
+            body,
             headers: {
                 'content-type': 'application/json',
                 'file-path': Buffer.from(key, 'utf-8').toString('hex')
             }
-        })
+        }, new TextEncoder().encode(body).byteLength)
 
         if (da.status === 409) {
             const data = await da.json()
@@ -692,7 +929,10 @@ export class NodeStorage{
             // Surface the server's error detail — without this the browser
             // console shows nothing while every save silently falls back to
             // a full write.
-            const body = await da.text().catch(() => '')
+            const body = await da.text().catch((error) => {
+                if (isRequestTimeout(error)) throw error
+                return ''
+            })
             console.error(`[Patch] Server rejected patch (${da.status}):`, body)
             return { success: false }
         }
@@ -705,7 +945,10 @@ export class NodeStorage{
             this._lastDbEtag = nextEtag
         }
         const persistWarning = data.persistWarning as PersistWarning | undefined
-        return { success: true, etag: nextEtag, persistWarning }
+        const serverTimings = data.timings && typeof data.timings === 'object'
+            ? data.timings as PatchServerTimings
+            : undefined
+        return { success: true, etag: nextEtag, persistWarning, serverTimings }
     }
 
     // ── Bulk asset operations (3-2-B) ──────────────────────────────────────────
@@ -873,16 +1116,35 @@ export class NodeStorage{
         return await da.json()
     }
 
-    async exportBackup(opts?: ExportBackupOptions): Promise<Response> {
+    /** Hands the backup export to the browser's own download manager. */
+    async downloadBackupExport(opts?: ExportBackupOptions): Promise<void> {
         const params = new URLSearchParams()
         if (opts?.target === 'upstream') params.set('target', 'upstream')
         if (opts?.mode === 'settings') params.set('mode', 'settings')
         if (opts?.moduleAssets === false) params.set('moduleAssets', '0')
         const query = params.toString()
-        const url = query ? `/api/backup/export?${query}` : '/api/backup/export'
-        const da = await this.authFetch(url)
-        if (da.status < 200 || da.status >= 300) throw `backup export error: ${da.status}`
-        return da
+        await this.startCookieDownload(query ? `/api/backup/export?${query}` : '/api/backup/export')
+    }
+
+    // A backup is streamed by the browser's download manager straight to disk
+    // instead of relayed through this tab (whose memory Safari fills with the
+    // whole file, and which non-secure origins route through a third-party
+    // page). The GET authenticates with the session cookie, so refresh it
+    // first. No x-session-id: registering a boot here would disturb the
+    // writer lock.
+    private async startCookieDownload(url: string): Promise<void> {
+        const res = await fetch('/api/session', {
+            method: 'POST',
+            headers: { 'risu-auth': await this.createAuth() },
+        })
+        if (!res.ok) throw new Error(`session refresh failed: ${res.status}`)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = ''
+        anchor.style.display = 'none'
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
     }
 
     // Key names + sizes only; values stay on the server until read per key.
@@ -943,7 +1205,7 @@ export class NodeStorage{
     async importBackup(
         file: Blob,
         onProgress?: (loaded: number, total: number) => void
-    ): Promise<{ok: boolean, assetsRestored: number, coldStorageFailed?: number}> {
+    ): Promise<{ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number}> {
         await this.prepareImport(file.size)
         const authHeader = await this.createAuth()
 
@@ -968,7 +1230,7 @@ export class NodeStorage{
 
             let parsedIndex = 0
             let leftover = ''
-            let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number} | null = null
+            let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number} | null = null
             let serverErrorMsg: string | null = null
             let serverErrorCode: string | null = null
 
@@ -1072,7 +1334,7 @@ export class NodeStorage{
     async restoreServerBackup(
         filename: string,
         onProgress?: (bytes: number, totalBytes: number) => void
-    ): Promise<{ok: boolean, assetsRestored: number, coldStorageFailed?: number}> {
+    ): Promise<{ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number}> {
         const da = await this.authFetch('/api/backup/server/restore', {
             method: 'POST',
             headers: {
@@ -1091,7 +1353,7 @@ export class NodeStorage{
         const reader = da.body!.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
-        let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number} | null = null
+        let result: {ok: boolean, assetsRestored: number, coldStorageFailed?: number, pluginStorageColdFailed?: number} | null = null
 
         while (true) {
             const { done, value } = await reader.read()
@@ -1123,11 +1385,78 @@ export class NodeStorage{
         if (da.status < 200 || da.status >= 300) throw new Error(`server backup delete error: ${da.status}`)
     }
 
-    async downloadServerBackup(filename: string): Promise<Response> {
-        const da = await this.authFetch(`/api/backup/server/download/${encodeURIComponent(filename)}`)
-        if (da.status === 404) throw new Error('Backup file not found')
-        if (da.status < 200 || da.status >= 300) throw new Error(`server backup download error: ${da.status}`)
-        return da
+    async downloadServerBackup(filename: string): Promise<void> {
+        await this.startCookieDownload(`/api/backup/server/download/${encodeURIComponent(filename)}`)
+    }
+
+    // ── RisuAI account import ───────────────────────────────────────────────
+
+    private async risuAccountRequest<T>(urlPath: string, init: RequestInit = {}): Promise<T> {
+        // At boot this is the first request, and the login prompt it may
+        // show must not count against the time limit below. Later checks
+        // (session init) stay inside it.
+        if (!this.authChecked) await this.checkAuth()
+        // These calls answer at once (the work runs in the background). One
+        // whose answer, headers or body, is not complete in time is dropped,
+        // so the next status poll still runs on a dropped phone link. Raced
+        // as well as aborted: the auth pre-flight fetches do not carry the
+        // signal.
+        const controller = new AbortController()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+                controller.abort()
+                reject(new DOMException(`No complete answer within ${RISU_ACCOUNT_REQUEST_TIMEOUT_MS}ms`, 'AbortError'))
+            }, RISU_ACCOUNT_REQUEST_TIMEOUT_MS)
+        })
+        timeout.catch(() => {})
+        try {
+            const da = await Promise.race([this.authFetch(urlPath, { ...init, signal: controller.signal }), timeout])
+            const ok = da.status >= 200 && da.status < 300
+            // A success body that is cut off must fail, not read as an empty
+            // answer; only an error answer may lack a JSON body.
+            const body = await Promise.race([ok ? da.json() : da.json().catch(() => ({})), timeout])
+            if (!ok) {
+                throw new RisuAccountImportError(body.error || `RisuAI account import error: ${da.status}`, body.code ?? null, da.status)
+            }
+            return body as T
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+
+    private postRisuAccount<T>(action: string, body: unknown = {}): Promise<T> {
+        return this.risuAccountRequest<T>(`/api/risu-account/${action}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        })
+    }
+
+    getRisuAccountImportConfig(): Promise<{ loginUrl: string, loginOrigin: string }> {
+        return this.risuAccountRequest('/api/risu-account/config')
+    }
+
+    getRisuAccountImportStatus(): Promise<RisuAccountImportStatus> {
+        return this.risuAccountRequest('/api/risu-account/status')
+    }
+
+    /** Starts reading the account database; poll the status for the summary. */
+    async prepareRisuAccountImport(token: string, id: string): Promise<void> {
+        await this.postRisuAccount('prepare', { token, id })
+    }
+
+    async startRisuAccountDownload(): Promise<void> {
+        await this.postRisuAccount('download')
+    }
+
+    async cancelRisuAccountImport(): Promise<void> {
+        await this.postRisuAccount('cancel')
+    }
+
+    /** Applies a download that has missing items; poll the status for the outcome. */
+    async applyRisuAccountImport(): Promise<void> {
+        await this.postRisuAccount('apply')
     }
 
     // ── Chat content (runtime lazy load) ────────────────────────────────────
@@ -1140,6 +1469,61 @@ export class NodeStorage{
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const buffer = new Uint8Array(await da.arrayBuffer())
         return normalizeChat(await decodeRisuSave(buffer))
+    }
+
+    /**
+     * Chat delta sync (see server `sendChatContent`): with a base, the server
+     * answers with only the messages after it when the prefix verifies —
+     * `deltaBase` is then set and `chat.message` holds just the rest.
+     */
+    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null> {
+        const headers: Record<string, string> = { 'x-chat-id': chatId }
+        if (base) {
+            headers['x-chat-base-count'] = String(base.count)
+            headers['x-chat-base-fp'] = base.fp
+        }
+        const da = await this.authFetchGetWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers })
+        if (da.status === 404) return null
+        if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
+        const deltaHeader = da.headers.get('x-chat-delta-base')
+        const deltaBase = deltaHeader !== null && base && Number(deltaHeader) === base.count ? base.count : null
+        const buffer = new Uint8Array(await da.arrayBuffer())
+        return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
+    }
+
+    /**
+     * Save a chat, optionally as a delta: `base` names the prefix the server
+     * already holds and `chat.message` carries only the messages after it.
+     * The body is gzipped when the browser can. Returns 'base-mismatch' when
+     * the server could not verify the prefix (the caller then saves in full).
+     */
+    async saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'> {
+        const encoded = encodeRisuSaveLegacy(chat)
+        const headers: Record<string, string> = {
+            'content-type': 'application/octet-stream',
+            'x-chat-id': chatId,
+        }
+        if (base) {
+            headers['x-chat-base-count'] = String(base.count)
+            headers['x-chat-base-fp'] = base.fp
+        }
+        const gzipped = await gzipForUpload(encoded)
+        if (gzipped) headers['content-encoding'] = 'gzip'
+        const body = gzipped ?? encoded
+        const da = await this.authFetchForSave(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, {
+            method: 'POST',
+            headers,
+            body: body as BodyInit,
+        }, body.byteLength)
+        if (base && da.status === 409) {
+            const body = await da.json().catch((error) => {
+                if (isRequestTimeout(error)) throw error
+                return {}
+            }) as { code?: string }
+            if (body?.code === 'CHAT_DELTA_BASE_MISMATCH') return 'base-mismatch'
+        }
+        if (da.status < 200 || da.status >= 300) throw new Error(`saveChatContent error: ${da.status}`)
+        return 'ok'
     }
 
     async saveChatContent(chaId: string, chatIndex: number, chatId: string, chat: any): Promise<void> {
@@ -1158,13 +1542,34 @@ export class NodeStorage{
     // ── Character archive (deactivate / activate) — see src/ts/characterArchive.ts ──
 
     /** Server writes + verifies the payload; returns the stub to keep in the database. */
-    async archiveCharacter(chaId: string): Promise<any> {
-        const da = await this.authFetch(`/api/characters/${encodeURIComponent(chaId)}/archive`, { method: 'POST' })
-        const body = await da.json().catch(() => ({})) as { ok?: boolean; stub?: any; error?: string; code?: string }
+    async archiveCharacter(chaId: string, arg: { acceptLostChats?: boolean } = {}): Promise<any> {
+        const da = await this.authFetch(`/api/characters/${encodeURIComponent(chaId)}/archive`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ acceptLostChats: arg.acceptLostChats === true }),
+        })
+        const body = await da.json().catch(() => ({})) as { ok?: boolean; stub?: any; error?: string; code?: string; chats?: string[] }
         if (da.status < 200 || da.status >= 300 || !body?.stub) {
-            throw new CharacterArchiveError(body?.code ?? `HTTP_${da.status}`, body?.error ?? `archive error: ${da.status}`)
+            throw new CharacterArchiveError(body?.code ?? `HTTP_${da.status}`, body?.error ?? `archive error: ${da.status}`, body?.chats)
         }
         return body.stub
+    }
+
+    /**
+     * Archive rows for many characters in one request. Throws only when the
+     * request as a whole fails; each character's outcome is in its result.
+     */
+    async archiveCharacters(chaIds: string[], arg: { acceptLostChats?: boolean } = {}): Promise<ArchiveBatchResult[]> {
+        const da = await this.authFetch('/api/characters/archive-batch', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ chaIds, acceptLostChats: arg.acceptLostChats === true }),
+        })
+        const body = await da.json().catch(() => ({})) as { ok?: boolean; results?: ArchiveBatchResult[]; error?: string; code?: string }
+        if (da.status < 200 || da.status >= 300 || !Array.isArray(body?.results)) {
+            throw new CharacterArchiveError(body?.code ?? `HTTP_${da.status}`, body?.error ?? `archive error: ${da.status}`)
+        }
+        return body.results
     }
 
     /** Server registers the chats and returns the client-view character (stub chats, manifest descriptor). */
@@ -1304,7 +1709,7 @@ export class NodeStorage{
 }
 
 async function digestPassword(message:string) {
-    const res = await fetch('/api/crypto', {
+    return await authRequest('/api/crypto', {
         body: JSON.stringify({
             data: message
         }),
@@ -1312,19 +1717,44 @@ async function digestPassword(message:string) {
             'content-type': 'application/json'
         },
         method: "POST"
+    }, async (res) => {
+        if(res.status < 200 || res.status >= 300){
+            throw new Error(`Password hashing failed (${res.status})`)
+        }
+        return await res.text()
     })
-    if(res.status < 200 || res.status >= 300){
-        throw new Error(`Password hashing failed (${res.status})`)
-    }
-    return await res.text()
 }
 
 /** Failure reported by the character archive endpoints; `code` is the server's error code. */
+/** One character's outcome in /api/characters/archive-batch. */
+export type ArchiveBatchResult =
+    | { chaId: string; ok: true; stub: any }
+    | { chaId: string; ok: false; code: string; error: string; chats?: string[] }
+
 export class CharacterArchiveError extends Error {
     code: string
-    constructor(code: string, message: string) {
+    /** Names of the chats the failure is about (ARCHIVE_CHATS_UNAVAILABLE). */
+    chats: string[]
+    constructor(code: string, message: string, chats: string[] = []) {
         super(message)
         this.name = 'CharacterArchiveError'
         this.code = code
+        this.chats = Array.isArray(chats) ? chats : []
+    }
+}
+
+// Chat bodies are text-heavy (Korean prose is ~3 bytes a character), so the
+// upload shrinks several-fold; small bodies are not worth the round trip
+// through the stream. The server's express.raw() inflates Content-Encoding
+// gzip transparently, and old servers never see this header from old code.
+const GZIP_MIN_BYTES = 8 * 1024
+
+async function gzipForUpload(bytes: Uint8Array): Promise<Uint8Array | null> {
+    if (bytes.byteLength < GZIP_MIN_BYTES || typeof CompressionStream === 'undefined') return null
+    try {
+        const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('gzip'))
+        return new Uint8Array(await new Response(stream).arrayBuffer())
+    } catch {
+        return null
     }
 }

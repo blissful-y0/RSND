@@ -21,7 +21,7 @@ beforeAll(async () => {
         characters: [{ chaId: 'c1', name: 'Char', chats: [], additionalAssets: [['x.png', 'assets/x', 'png'], ['y.png', 'assets/y', 'png']] }],
         modules: [],
     }
-    const seed = encodeBackup([{ name: 'database.risudat', data: Buffer.from(utils.encodeRisuSaveLegacy(db)) }])
+    const seed = encodeBackup([{ name: 'x', data: Buffer.from('fixture-x') }, { name: 'y', data: Buffer.from('fixture-y') }, { name: 'database.risudat', data: Buffer.from(utils.encodeRisuSaveLegacy(db)) }])
     expect((await client.importBackup(seed)).ok).toBe(true)
 })
 

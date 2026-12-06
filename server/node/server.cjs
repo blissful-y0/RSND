@@ -5,6 +5,7 @@ const https = require('https');
 const path = require('path');
 const net = require('net');
 const compression = require('compression');
+const { messageFingerprints, prefixFingerprint } = require('./chatFingerprint.cjs');
 const htmlparser = require('node-html-parser');
 const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync } = require('fs');
 const fs = require('fs/promises')
@@ -24,7 +25,7 @@ const getVips = () => {
     return _vipsPromise
 }
 const { kvGet, kvSet, kvDel, kvList,
-        kvDelPrefix, kvListWithSizes, kvListWithSizesAndUpdatedAt, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
+        kvDelPrefix, kvListWithSizes, kvSize, kvGetUpdatedAt, kvCopyValue, clearEntities, checkpointWal,
         gcChunks, reclaimableChunkBytes, isDbBlobChunked, snapshotFootprint, db: sqliteDb } = require('./db.cjs');
 const {
     addLogBatch, queryLogs, clearLogs, countLogs,
@@ -36,6 +37,7 @@ const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, norm
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
+const upstreamPluginStorage = require('./upstream-plugin-storage.cjs');
 const { createAssetManifestStore } = require('./assetManifestStore.cjs');
 const {
     stripAssetManifests,
@@ -75,6 +77,10 @@ let dbCache = {};
 let saveTimers = {};
 const SAVE_INTERVAL = 5000;
 let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
+// chaId → archivedAt of characters activated in this process whose return to
+// `characters` the client has not saved yet. Their chats live only in
+// fullChatStore until then, so initChatStore carries them over (see there).
+const pendingActivations = new Map();
 const databasePatchHashCache = createPatchHashCache(calculateHash);
 
 // ETag for database.bin
@@ -205,8 +211,19 @@ function getSnapshotLimits() {
 // Walk newest → oldest; keep within both limits, delete the rest. The most
 // recent snapshot is always kept (even if it alone exceeds the byte limit) so
 // we never end up with zero backups after a config change.
+// Snapshot a restore is reading from. The restore flushes a pending save
+// first, and that flush can take a new snapshot and trim the oldest one —
+// which may be the very snapshot being restored.
+let restoringSnapshotKey = null;
+// Snapshot taken right before a backup import replaces the database, kept
+// until the import is done: the plugin-storage split near its end forces
+// another snapshot, and with a small count or byte limit that trim dropped
+// the only copy from before the import.
+let preImportSnapshotKey = null;
+
 function trimSnapshotsToLimits() {
     const { maxCount, maxBytes } = getSnapshotLimits();
+    const pluginSize = snapshotPluginSizer();
     // Size each snapshot by its marginal disk cost (chunks not shared with the
     // live blob), not its logical size — chunked snapshots share chunks, so a
     // logical measure would over-trim ones that cost almost nothing on disk.
@@ -215,7 +232,7 @@ function trimSnapshotsToLimits() {
             const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
             // Plugin bytes are marginal too: blobs only this snapshot references
             // (see plugin-storage-store.cjs snapshotBytes).
-            return { key, size: snapshotFootprint(key) + snapshotPluginBytes(key), ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
+            return { key, size: snapshotFootprint(key) + pluginSize(key).bytes, ts: Number.isFinite(tsRaw) ? tsRaw : 0 };
         })
         .sort((a, b) => b.ts - a.ts);
 
@@ -226,6 +243,7 @@ function trimSnapshotsToLimits() {
         const isFirst = i === 0;
         const fitsByCount = i < maxCount;
         const fitsByBytes = runningBytes + e.size <= maxBytes;
+        if (e.key === restoringSnapshotKey || e.key === preImportSnapshotKey) continue;
         if (isFirst || (fitsByCount && fitsByBytes)) {
             runningBytes += e.size;
         } else {
@@ -241,7 +259,7 @@ function trimSnapshotsToLimits() {
 // the split has run, so every snapshot also carries a content-addressed map
 // of the plugin-storage/ rows (see plugin-storage-store.cjs snapshotTo).
 // These helpers keep the two halves created, sized, deleted and restored
-// together. snapshotPluginBytes is the marginal cost (blobs only that
+// together. snapshotPluginSizer gives the marginal cost (blobs only that
 // snapshot references + its map row); dropping a snapshot GCs its unique
 // blobs in the same transaction.
 // Only the exact `database/dbbackup-<digits>.bin` shape names a snapshot. A
@@ -257,8 +275,11 @@ function snapshotPluginId(key) {
     return m[1];
 }
 
-function snapshotPluginBytes(key) {
-    return pluginStorage.snapshotBytes(snapshotPluginId(key));
+// Sizes the plugin halves of all snapshots in one pass and returns
+// key → { bytes, logicalBytes }; bytes is the marginal cost.
+function snapshotPluginSizer() {
+    const sizeOf = pluginStorage.snapshotSizer();
+    return (key) => sizeOf(snapshotPluginId(key));
 }
 
 function deleteSnapshot(key) {
@@ -280,14 +301,18 @@ function listSnapshotKeys() {
 
 function snapshotUsage() {
     const keys = listSnapshotKeys();
+    const pluginSize = snapshotPluginSizer();
     let bytes = 0, logicalBytes = 0;
     for (const k of keys) {
-        const id = snapshotPluginId(k);
-        bytes += snapshotFootprint(k) + pluginStorage.snapshotBytes(id);
-        logicalBytes += (kvSize(k) || 0) + pluginStorage.snapshotLogicalBytes(id);
+        const plugin = pluginSize(k);
+        bytes += snapshotFootprint(k) + plugin.bytes;
+        logicalBytes += (kvSize(k) || 0) + plugin.logicalBytes;
     }
     return { count: keys.length, bytes, logicalBytes };
 }
+
+// Last snapshot number handed out by this process (see the stamp below).
+let lastSnapshotStamp = 0;
 
 // `force` skips the cooldown — used before one-way migrations, where a
 // snapshot of the pre-migration blob is the only rollback path.
@@ -306,22 +331,61 @@ function createBackupAndRotate({ force = false } = {}) {
         return;
     }
 
-    const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
+    // Keys have 100 ms resolution, and a new snapshot must sort newest (trim
+    // keeps the newest). Two snapshots inside one step (the forced one before
+    // a backup import, then the one the plugin-storage split forces right after
+    // it) shared a key, so the second overwrote the only pre-import copy; and a
+    // number below one already handed out would be trimmed at once. Count up
+    // from the last one, skipping keys left from before a restart. The key
+    // stays digits. The first time, start above the existing snapshots: a
+    // clock set back (a board without a clock booting before time sync) would
+    // otherwise give the new one the oldest number.
+    if (lastSnapshotStamp === 0) {
+        for (const key of listSnapshotKeys()) {
+            const existing = Number(key.slice(DB_BACKUP_PREFIX.length, -4));
+            if (Number.isFinite(existing) && existing > lastSnapshotStamp) lastSnapshotStamp = existing;
+        }
+    }
+    let stamp = Math.max(Number((now / 100).toFixed()), lastSnapshotStamp + 1);
+    let backupKey = '';
     // Blob + plugin rows land atomically so a snapshot never exists half-made.
     sqliteDb.transaction(() => {
+        while (kvSize(`${DB_BACKUP_PREFIX}${stamp}.bin`) !== null) stamp++;
+        backupKey = `${DB_BACKUP_PREFIX}${stamp}.bin`;
         kvCopyValue('database/database.bin', backupKey);
         pluginStorage.snapshotTo(snapshotPluginId(backupKey));
     })();
+    lastSnapshotStamp = stamp;
     // Advance the cooldown only once the snapshot is committed: a throw above
     // must not suppress the next attempt for the whole interval.
     lastBackupTime = now;
     trimSnapshotsToLimits();
+    return backupKey;
 }
 
+// The flush that took the persist timer, while it is still writing.
+let dbFlushInFlight = null;
+
 async function flushPendingDb() {
-    if (saveTimers[DB_HEX_KEY]) {
-        clearTimeout(saveTimers[DB_HEX_KEY]);
-        delete saveTimers[DB_HEX_KEY];
+    // /api/read and export flush outside the storage queue. A flush that
+    // finds the timer already taken must wait for that write: a cold load
+    // right after would otherwise read the disk from before it.
+    while (dbFlushInFlight) await dbFlushInFlight.catch(() => {});
+    if (!saveTimers[DB_HEX_KEY]) return;
+    const flush = writePendingDb();
+    dbFlushInFlight = flush;
+    try {
+        await flush;
+    } finally {
+        if (dbFlushInFlight === flush) dbFlushInFlight = null;
+    }
+}
+
+async function writePendingDb() {
+    clearTimeout(saveTimers[DB_HEX_KEY]);
+    delete saveTimers[DB_HEX_KEY];
+    const cold = !dbCache[DB_HEX_KEY];
+    try {
         if (dbCache[DB_HEX_KEY]) {
             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
         } else if (fullChatStore && fullChatStore.size > 0) {
@@ -331,10 +395,45 @@ async function flushPendingDb() {
                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
                 kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
+                clearPersistFailure();
             }
         }
-        createBackupAndRotate();
+    } catch (error) {
+        // The timer was the only record that memory is ahead of disk.
+        if (cold) retryColdPersistLater('flush');
+        else retryDatabasePersistLater('flush');
+        throw error;
     }
+    createBackupAndRotate();
+}
+
+// A failed persist used to drop its timer, so nothing wrote the pending
+// changes again until the next edit (and a restart lost them). Try again
+// later while the cache still holds them. A guard that refused to persist
+// drops dbCache on purpose; then there is nothing to retry, and a no-op
+// "success" must not clear the failure it recorded.
+const PERSIST_RETRY_MS = process.env.POCKETRISU_PERSIST_RETRY_MS
+    ? Number(process.env.POCKETRISU_PERSIST_RETRY_MS)
+    : 30_000; // override for tests
+function retryDatabasePersistLater(source) {
+    if (!dbCache[DB_HEX_KEY] || saveTimers[DB_HEX_KEY]) return;
+    scheduleDatabasePersist(`${source}:retry`, PERSIST_RETRY_MS);
+}
+
+// The same for a write of the chat store with no dbCache (right after a
+// restart or an import): the store is still ahead of disk. The timer is the
+// record of that — the next flush writes again, a cold load's included,
+// which then fails rather than rebuild the store without those bodies — and
+// it also retries on its own.
+function retryColdPersistLater(source) {
+    if (saveTimers[DB_HEX_KEY]) return;
+    const timer = setTimeout(() => {
+        queueStorageOperation(async () => {
+            if (saveTimers[DB_HEX_KEY] !== timer) return;
+            await flushPendingDb();
+        }).catch((error) => logger.error(`[${source}] Retry failed:`, error));
+    }, PERSIST_RETRY_MS);
+    saveTimers[DB_HEX_KEY] = timer;
 }
 
 // ── /api/patch × plugin storage ─────────────────────────────────────────────
@@ -380,10 +479,15 @@ function partitionPluginStorageOps(patch) {
 // Returns false when there is no blob on disk.
 async function loadDbCacheIfMissing({ createBackup = false } = {}) {
     if (dbCache[DB_HEX_KEY]) return true;
+    // A chat body saved while the cache was cold (right after a restart or an
+    // import) is only in fullChatStore until the debounced persist, and the
+    // load below rebuilds the store from disk. Write it out first.
+    await flushPendingDb();
     const raw = kvGet('database/database.bin');
     if (!raw) return false;
-    const dbObj = await decodeDatabaseWithPersistentChatIds(raw, { createBackup });
-    initChatStore(dbObj);
+    // The flush writes only chats the database lists; a body posted before
+    // its entry is carried across the rebuild (carryUnlistedChatPosts).
+    const dbObj = await initChatStoreFromDisk(await decodeDatabaseWithPersistentChatIds(raw, { createBackup }));
     dbCache[DB_HEX_KEY] = normalizeJSON(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
     return true;
 }
@@ -391,6 +495,8 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
 function invalidateDbCache() {
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
+    pendingActivations.clear();
+    unlistedChatPosts.clear();
     if (saveTimers[DB_HEX_KEY]) {
         clearTimeout(saveTimers[DB_HEX_KEY]);
         delete saveTimers[DB_HEX_KEY];
@@ -412,6 +518,40 @@ function assignMissingChatIds(dbObj) {
         }
     }
     return changed;
+}
+
+// Character and chat ids made unique the way the browser's assignIds
+// (src/ts/bootstrap.ts) does it — one set over every chaId and chat id, in
+// order, the first occurrence keeps its id — but here, on the full decoded
+// database, where each chat still carries its body. The browser renaming a
+// duplicate on its own left the server's body under the old id: the chat
+// opened empty and the next save dropped the body from disk (and two chats
+// sharing an id inside one character shared one body on the server). Once
+// this has run and persisted, the browser finds nothing to rename.
+function dedupeCharacterAndChatIds(dbObj) {
+    const renamed = [];
+    if (!Array.isArray(dbObj?.characters)) return renamed;
+    const seen = new Set();
+    for (const char of dbObj.characters) {
+        if (!char || typeof char !== 'object') continue;
+        if (!char.chaId || seen.has(char.chaId)) {
+            const next = nodeCrypto.randomUUID();
+            if (char.chaId) renamed.push(`character ${char.chaId} → ${next}`);
+            char.chaId = next;
+        }
+        seen.add(char.chaId);
+        if (!Array.isArray(char.chats)) continue;
+        for (const chat of char.chats) {
+            if (!chat || typeof chat !== 'object') continue;
+            if (!chat.id || seen.has(chat.id)) {
+                const next = nodeCrypto.randomUUID();
+                if (chat.id) renamed.push(`chat ${char.chaId}/${chat.id} → ${next}`);
+                chat.id = next;
+            }
+            seen.add(chat.id);
+        }
+    }
+    return renamed;
 }
 
 // Recovers chats whose folderId points to a deleted folder. The previous merge
@@ -462,11 +602,27 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
     // Failed characters are promoted to safe blank characters — their KV data is preserved for manual recovery.
     const coldRestoreResult = restoreColdStorageCharactersInDb(dbObj);
     if (coldRestoreResult.restored > 0 || coldRestoreResult.failed > 0) needsPersist = true;
+
+    // After the cold-storage restore: it replaces restored characters' chats
+    // wholesale and may bring duplicate or missing ids back.
+    const renamedIds = dedupeCharacterAndChatIds(dbObj);
+    if (renamedIds.length > 0) {
+        needsPersist = true;
+        logger.warn(`[Load] Renamed ${renamedIds.length} duplicate character/chat id(s), keeping each chat's content: ${renamedIds.slice(0, 5).join(', ')}`);
+    }
     if (coldRestoreResult.failed > 0) {
         logger.error(`[ColdStorage] ${coldRestoreResult.failed} character(s) could not be restored and were converted to safe blank characters. Cold storage KV data is preserved.`);
         for (const name of coldRestoreResult.failedNames) {
             logger.error(`[ColdStorage]   - "${name}"`);
         }
+    }
+
+    // Same one-time path for upstream's cold-storage-backed plugin storage.
+    // Must run before the kv split below so the restored values move with it.
+    const coldPluginResult = restoreColdPluginStorageInDb(dbObj);
+    if (coldPluginResult) {
+        needsPersist = true;
+        logPluginStorageRestore('Restored', coldPluginResult);
     }
 
     // One-time move of pluginCustomStorage into kv (plugin-storage/*). Runs on
@@ -494,6 +650,17 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         logger.error('[PluginStorage] Migration failed; plugin data stays in database.bin', e);
     }
 
+    let leakedPluginResult = null;
+    try {
+        leakedPluginResult = recoverLeakedPluginStorageKeys(dbObj);
+    } catch (e) {
+        logger.error('[PluginStorage] Recovering upstream plugin storage keys from kv failed; they stay as they are', e);
+    }
+    if (leakedPluginResult) {
+        needsPersist = true;
+        logPluginStorageRestore('Recovered', leakedPluginResult);
+    }
+
     if (needsPersist) {
         try {
             kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(dbObj)));
@@ -513,6 +680,7 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
     }
     if (migrationResult) {
         migrationResult.coldStorageFailed = coldRestoreResult.failed;
+        migrationResult.pluginStorageColdFailed = (coldPluginResult?.failed || 0) + (leakedPluginResult?.failed || 0);
     }
     return dbObj;
 }
@@ -553,7 +721,9 @@ function chatToStub(chat) {
  * reproduce the hybrid on disk.
  */
 function initChatStore(dbObj) {
+    const previous = fullChatStore;
     fullChatStore = new Map();
+    carryPendingActivations(previous, dbObj);
     if (!dbObj?.characters) return;
     for (const char of dbObj.characters) {
         if (!char?.chaId || !char.chats) continue;
@@ -577,6 +747,96 @@ function initChatStore(dbObj) {
             fullChatStore.set(char.chaId, charChats);
         }
     }
+    carryUnlistedChatPosts(previous, dbObj);
+}
+
+// Chat bodies posted while the database did not list the chat: a chat (or a
+// character) created on the client reaches the server before the patch that
+// adds its entry. Every store rebuild — a persist, a full write, a cold load —
+// keeps only listed chats, and disk has no copy of these, so carry them across
+// until the database lists them. A post the entry never follows (the chat was
+// deleted first) is forgotten after UNLISTED_CHAT_POST_TTL_MS.
+const unlistedChatPosts = new Map(); // `${chaId}\0${chatId}` → { chaId, chatId, at }
+const UNLISTED_CHAT_POST_TTL_MS = 10 * 60 * 1000;
+
+function isChatListed(dbObj, chaId, chatId) {
+    const char = Array.isArray(dbObj?.characters) ? dbObj.characters.find((c) => c?.chaId === chaId) : null;
+    return Array.isArray(char?.chats) && char.chats.some((chat) => chat?.id === chatId);
+}
+
+function recordChatPost(chaId, chatId) {
+    if (isChatListed(dbCache[DB_HEX_KEY], chaId, chatId)) return;
+    unlistedChatPosts.set(`${chaId}\0${chatId}`, { chaId, chatId, at: Date.now() });
+}
+
+// Once the database lists a posted chat, its body is persisted like any other
+// one. A delete that follows before the next rebuild must not find the post
+// still on record and carry the deleted body across it.
+function forgetListedChatPosts(dbObj) {
+    if (unlistedChatPosts.size === 0) return;
+    for (const [key, post] of unlistedChatPosts) {
+        if (isChatListed(dbObj, post.chaId, post.chatId)) unlistedChatPosts.delete(key);
+    }
+}
+
+function carryUnlistedChatPosts(previous, dbObj) {
+    if (unlistedChatPosts.size === 0) return;
+    const now = Date.now();
+    // A deactivated character's chats are carryPendingActivations' business.
+    const archived = new Set(archivedStubsOf(dbObj).map((s) => s.chaId));
+    for (const [key, post] of unlistedChatPosts) {
+        if (now - post.at > UNLISTED_CHAT_POST_TTL_MS || isChatListed(dbObj, post.chaId, post.chatId)) {
+            unlistedChatPosts.delete(key);
+            continue;
+        }
+        const body = previous?.get(post.chaId)?.get(post.chatId);
+        if (!body || archived.has(post.chaId)) continue;
+        if (!fullChatStore.has(post.chaId)) fullChatStore.set(post.chaId, new Map());
+        fullChatStore.get(post.chaId).set(post.chatId, body);
+    }
+}
+
+// An activated character's chats are registered here before the client's save
+// puts the character back into `characters`. A store rebuild in between (any
+// persist) would drop them: the save that returns the character is then
+// refused as "returned from the archive without activation", and chat bodies
+// posted meanwhile are lost. Keep them while the character is still off the
+// list and its archive stub is the version that was activated; forget the
+// activation once it is listed or the stub is gone or replaced.
+function carryPendingActivations(previous, dbObj) {
+    if (pendingActivations.size === 0) return;
+    const listed = new Set((Array.isArray(dbObj?.characters) ? dbObj.characters : []).map((c) => c?.chaId).filter(Boolean));
+    const stubAt = new Map(archivedStubsOf(dbObj).map((s) => [s.chaId, s.archivedAt]));
+    for (const [chaId, archivedAt] of pendingActivations) {
+        if (listed.has(chaId) || stubAt.get(chaId) !== archivedAt) {
+            pendingActivations.delete(chaId);
+            continue;
+        }
+        const chats = previous?.get(chaId);
+        if (chats) fullChatStore.set(chaId, chats);
+    }
+}
+
+/**
+ * initChatStore for a database just decoded from disk. A reactivated
+ * character can sit on disk with bodiless `_stub` chats whose bodies only its
+ * archive rows hold; restore them before anything reads the store, or a chat
+ * opened before the next save loads empty and the edit that follows replaces
+ * the history for good. A failure here only logs: the app must still load,
+ * and the persist path refuses on its own when a row is unreadable.
+ * Returns the database the store was built from.
+ */
+async function initChatStoreFromDisk(dbObj) {
+    let db = dbObj;
+    if (findUnmergedArchivedChats(dbObj).length > 0) {
+        try {
+            db = await restoreArchivedChatsForDisk(dbObj, 'load');
+        } catch (error) {
+            logger.warn(`[Archive] load: could not restore chats from archive rows: ${error?.message || error}`);
+        }
+    }
+    initChatStore(db);
+    return db;
 }
 
 /**
@@ -771,7 +1031,7 @@ async function ensureChatStore() {
     const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
         createBackup: true,
     });
-    initChatStore(dbObj);
+    await initChatStoreFromDisk(dbObj);
 }
 
 // Stub metadata fields a JSON Patch may legitimately touch on a `chats[i]`
@@ -883,11 +1143,16 @@ function findStubFlagLossChats(fullDb) {
 /**
  * Persist dbCache to disk with full chats merged back in.
  */
+// Duration of the last successful debounced database write, reported with
+// /api/patch responses for the client's save dashboard.
+let lastDbPersistMs = null;
+
 async function persistDbCacheWithChats(filePath, decodedKey) {
     const strippedDb = dbCache[filePath];
     if (!strippedDb) return;
+    const persistStartedAt = performance.now();
     await ensureChatStore();
-    const fullDb = hydrateDatabaseForDisk(strippedDb);
+    let fullDb = hydrateDatabaseForDisk(strippedDb);
 
     // Disk protection guard: abort persist when reassemble produced metadata-only
     // chats. Writing them would lock the loss in (next /api/read returns the
@@ -906,20 +1171,21 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
             delete dbCache[filePath];
             throw err;
         }
-        // A character that came back from the archive without /activate in
-        // this process (e.g. server restarted in between) still has bodiless
-        // `_stub` chats after reassembly. Writing them would strand the
-        // character; its payload is intact in kv, so refuse and let the
-        // client re-activate.
-        const unmerged = findUnmergedArchivedChats(fullDb);
-        if (unmerged.length > 0) {
-            const err = new Error(
-                `persist aborted: ${unmerged.length} deactivated character(s) returned without their chats — `
-                + `re-activate them. sample=[${unmerged.slice(0, 3).join(', ')}]`
-            );
-            recordPersistFailure(err, 'persistDbCacheWithChats:archive-unmerged');
-            delete dbCache[filePath];
-            throw err;
+        // A character that came back from the archive without its chats
+        // registered in this process (e.g. server restarted in between) still
+        // has bodiless `_stub` chats after reassembly. Its payload is intact
+        // in kv: fill them from there instead of writing stubs over them.
+        // Refusing the whole persist instead left every save failing with no
+        // way out for the user. Only an unreadable row still aborts.
+        if (findUnmergedArchivedChats(fullDb).length > 0) {
+            try {
+                fullDb = await restoreArchivedChatsForDisk(fullDb, 'persist');
+            } catch (error) {
+                const err = new Error(`persist aborted: a deactivated character's archive row is unreadable — ${error?.message || error}`);
+                recordPersistFailure(err, 'persistDbCacheWithChats:archive-unreadable');
+                delete dbCache[filePath];
+                throw err;
+            }
         }
     }
 
@@ -941,14 +1207,16 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
     // would resurrect the cleared values until the next /api/read.
     if (decodedKey === 'database/database.bin') {
         initChatStore(fullDb);
+        lastDbPersistMs = Math.round(performance.now() - persistStartedAt);
     }
 }
 
-function scheduleDatabasePersist(source = 'database') {
+function scheduleDatabasePersist(source = 'database', delay = SAVE_INTERVAL) {
     if (saveTimers[DB_HEX_KEY]) clearTimeout(saveTimers[DB_HEX_KEY]);
     const timer = setTimeout(() => {
         queueStorageOperation(async () => {
             if (saveTimers[DB_HEX_KEY] !== timer) return;
+            let failed = false;
             try {
                 await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
                 clearPersistFailure();
@@ -957,11 +1225,13 @@ function scheduleDatabasePersist(source = 'database') {
             } catch (error) {
                 logger.error(`[${source}] Error saving database.bin:`, error);
                 recordPersistFailure(error, source);
+                failed = true;
             } finally {
                 if (saveTimers[DB_HEX_KEY] === timer) delete saveTimers[DB_HEX_KEY];
             }
+            if (failed) retryDatabasePersistLater(source);
         }).catch((error) => logger.error(`[${source}] Storage queue failed:`, error));
-    }, SAVE_INTERVAL);
+    }, delay);
     saveTimers[DB_HEX_KEY] = timer;
 }
 
@@ -1039,7 +1309,13 @@ function shouldCompress(req, res) {
     // 502-avoidance the streaming endpoints were built for. compressible's
     // mime-db happens not to list application/x-ndjson today (so this is
     // a no-op in practice) but a future dep upgrade could flip it on.
+    // Exception: the plugin-storage dump is a bulk transfer the client reads
+    // to the end (no heartbeats), and long-term-memory plugins push it to
+    // hundreds of MB of text — over a remote link gzip pays off (#93).
     if (contentType.includes('application/x-ndjson')) {
+        if (url.split('?')[0] === '/api/plugin-storage/all') {
+            return true;
+        }
         return false;
     }
     // Already-compressed media formats: gzip adds CPU cost with ~0% size gain
@@ -1277,6 +1553,11 @@ const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
 const hexRegex = /^[0-9a-fA-F]+$/;
 const BACKUP_IMPORT_MAX_BYTES = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES ?? '0');
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
+// Backup uploads are cut off once the client has sent nothing for this long
+// (upload-stall.cjs).
+const BACKUP_UPLOAD_STALL_MS = Number(process.env.POCKETRISU_BACKUP_UPLOAD_STALL_MS) || 2 * 60 * 1000;
+const { watchUploadStall: watchUploadStallFor } = require('./upload-stall.cjs');
+const watchUploadStall = (req) => watchUploadStallFor(req, BACKUP_UPLOAD_STALL_MS);
 // Minimum free disk space headroom multiplier: require 2× the backup size to be free
 const BACKUP_DISK_HEADROOM = 2;
 // Heartbeat interval for NDJSON import progress stream. 5 s by default —
@@ -1468,6 +1749,23 @@ function getInlaySidecarPath(id) {
     return p;
 }
 
+// Derived thumbnails live in a subfolder (inlay scans only look at files; the
+// import swap replaces the whole inlay folder, cache included). A thumbnail is
+// named after the exact source version it was built from, so a cache hit can
+// never be stale; removing a source file removes its version's thumbnail.
+const inlayThumbDir = path.join(inlayDir, '.thumbs')
+
+function inlaySourceVersion(stat) {
+    return `${Math.floor(stat.mtimeMs)}-${stat.size}`;
+}
+
+function getInlayThumbPath(id, version) {
+    if (!isSafeInlayId(id)) throw new Error(`Invalid inlay id: ${id}`);
+    const p = path.join(inlayThumbDir, `${id}.${version}.webp`);
+    assertInsideInlayDir(p);
+    return p;
+}
+
 async function ensureInlayDir() {
     await fs.mkdir(inlayDir, { recursive: true });
 }
@@ -1625,12 +1923,19 @@ function writeInlayFileSync(id, ext, buffer, info = null) {
 async function deleteInlayRawFile(id) {
     const filePath = await resolveInlayFilePath(id);
     if (!filePath) return;
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (stat) await fs.unlink(getInlayThumbPath(id, inlaySourceVersion(stat))).catch(() => {});
     await fs.unlink(filePath).catch(() => {});
 }
 
 function deleteInlayRawFileSync(id) {
     const filePath = resolveInlayFilePathSync(id);
     if (!filePath) return;
+    try {
+        unlinkSync(getInlayThumbPath(id, inlaySourceVersion(statSync(filePath))));
+    } catch {
+        // ignore
+    }
     try {
         unlinkSync(filePath);
     } catch {
@@ -1825,6 +2130,14 @@ function sessionAuthMiddleware(req, res, next) {
     res.status(401).end()
 }
 
+// Backup GETs are also opened as plain browser downloads (<a download>), which
+// carry the session cookie (HttpOnly, SameSite=Strict) but no risu-auth header.
+async function checkBackupDownloadAuth(req, res) {
+    const token = parseSessionCookie(req)
+    if (token && (sessions.get(token) ?? 0) > Date.now()) return true
+    return checkAuth(req, res)
+}
+
 // MIME detection by magic bytes (fallback when key has no extension)
 function detectMime(buf) {
     if (!buf || buf.length < 12) return 'application/octet-stream'
@@ -1863,9 +2176,55 @@ async function checkDiskSpace(requiredBytes) {
 // not kick a PC mid-session); ownership moves on the first WRITE from a
 // freshly-booted session, and only stale sessions get 423.
 const { createSessionLock } = require('./session-lock.cjs');
-const sessionLock = createSessionLock();
+// The holder is stored so a restart keeps it (session-lock.cjs). A config/
+// key: backups neither export nor replace it.
+const SESSION_LOCK_KEY = 'config/session-lock';
+function readStoredSessionHolder() {
+    try {
+        const raw = kvGet(SESSION_LOCK_KEY);
+        return raw ? JSON.parse(Buffer.from(raw).toString('utf-8')) : null;
+    } catch {
+        return null;
+    }
+}
+const sessionLock = createSessionLock({
+    initialActive: readStoredSessionHolder(),
+    onActiveChange: (holder) => {
+        try {
+            kvSet(SESSION_LOCK_KEY, Buffer.from(JSON.stringify(holder), 'utf-8'));
+        } catch (error) {
+            console.warn('[Session] Could not store the write lock holder:', error?.message);
+        }
+    },
+});
+const SESSION_WRITE_MAX_MS = process.env.POCKETRISU_SESSION_WRITE_MAX_MS
+    ? Number(process.env.POCKETRISU_SESSION_WRITE_MAX_MS)
+    : 5 * 60 * 1000;
+// Below the client's 30 s request timeout, so the page gets an answer.
+const SESSION_IDLE_WAIT_MS = 10 * 1000;
 
-function checkActiveSession(req, res) {
+// Waits until no accepted write is under way, then runs onIdle in that same
+// synchronous step: another request can start a write between a waiter's
+// wake-up and the code after its await. Returns false without running
+// onIdle if the wait takes longer than SESSION_IDLE_WAIT_MS.
+async function whenSessionWritesIdle(onIdle) {
+    const deadline = Date.now() + SESSION_IDLE_WAIT_MS;
+    while (!sessionLock.isIdle()) {
+        const left = deadline - Date.now();
+        if (left <= 0 || !await sessionLock.whenIdle(left)) return false;
+    }
+    onIdle();
+    return true;
+}
+
+function checkActiveSession(req, res, { allowDuringAccountImport = false, changesData = true, replacesData = false } = {}) {
+    // A started RisuAI account import will replace all data: nothing may
+    // write until it ends. Its own routes work from any open import screen.
+    if (risuAccountImport.isBlocking()) {
+        if (allowDuringAccountImport) return true
+        res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
+        return false
+    }
     const clientSessionId = req.headers['x-session-id']
     // The client attaches x-user-active only when a real user gesture happened
     // recently — automatic writes (boot housekeeping, flush-on-hide) carry no
@@ -1875,7 +2234,51 @@ function checkActiveSession(req, res) {
     if (result.tookOver) {
         console.log('[Session] Write lock taken over by a freshly-booted session')
     }
-    if (result.ok) return true
+    if (result.ok) {
+        // Under way until the route answers, which it does once its write is
+        // applied (session-lock.cjs writeStarted). That answer comes with
+        // 'prefinish' even when the client has gone; 'close' fires as soon as
+        // the connection drops, while the route goes on writing. Routes that
+        // leave the data as it was (a backup copy, compacting the database)
+        // can run for minutes and a page booting meanwhile reads the same
+        // data, so they are not counted.
+        if (!changesData) return true
+        sessionLock.writeStarted()
+        // 'running' → 'released' (by the cap) → 'ended'
+        let state = 'running'
+        const end = () => {
+            if (state === 'ended') return
+            clearTimeout(cap)
+            // Pages booted after the cap let them through read the data
+            // without this write: none of them may save over it now.
+            if (state === 'released') sessionLock.revokeAll()
+            else sessionLock.writeEnded()
+            state = 'ended'
+        }
+        res.once('prefinish', end)
+        // A route that fails after its answer started never answers in full;
+        // the error middleware ends it then.
+        res.locals.endSessionWrite = end
+        // A write still running after SESSION_WRITE_MAX_MS must not hold every
+        // page boot back. Whatever it has put in the storage queue lands
+        // first; whatever it does later is covered by end(). Backup imports
+        // (replacesData) replace the data outside that queue, so a release
+        // would let pages boot fresh and save right before the import
+        // overwrites them: those keep counting until they end, and cut off a
+        // stalled upload themselves (watchUploadStall).
+        let cap = null
+        if (!replacesData) {
+            cap = setTimeout(() => {
+                queueStorageOperation(async () => {}).then(() => {
+                    if (state !== 'running') return
+                    state = 'released'
+                    sessionLock.writeEnded()
+                })
+            }, SESSION_WRITE_MAX_MS)
+            cap.unref()
+        }
+        return true
+    }
     res.status(423).json({ error: 'Session deactivated' })
     return false
 }
@@ -1929,7 +2332,7 @@ function normalizeFilePathHeader(value) {
 }
 
 function isHex(str) {
-    return hexRegex.test(str.toUpperCase().trim()) || str === '__password';
+    return hexRegex.test(str.toUpperCase().trim());
 }
 
 async function hashJSON(json){
@@ -1990,6 +2393,15 @@ function createTimeoutController(timeoutMs) {
 // on purpose — thinking models stay silent for minutes before the first byte.
 const PROXY_IDLE_TIMEOUT_MS = 600000;
 
+// The client hanging up (Stop, closed tab) must cancel the upstream request.
+// Once the body streams, pipeline() tears the upstream down on its own; this
+// covers the wait before the first byte, which can run for minutes.
+function abortUpstreamOnClientClose(res, idle) {
+    res.on('close', () => {
+        if (!res.writableEnded) idle.abort();
+    });
+}
+
 function createIdleWatchdog(idleMs, totalSignal) {
     const controller = new AbortController();
     let timer = null;
@@ -2004,6 +2416,7 @@ function createIdleWatchdog(idleMs, totalSignal) {
     return {
         signal: controller.signal,
         idle: () => firedIdle,
+        abort: () => controller.abort(),
         touch: arm,
         // Resets the idle timer on every chunk that flows through the relay.
         transform: () => new Transform({
@@ -2666,8 +3079,8 @@ function backupImportError(message, code) {
 // its local backups since v2026.6.102 (kwaroran/RisuAI d0548267). The key is
 // fetched from sv.risuai.xyz per backup and is not obtainable from here.
 const BACKUP_ENCRYPTED_MESSAGE =
-    'This backup was exported from RisuAI while logged in to a web account (sync), so its database is encrypted and cannot be imported. ' +
-    'In RisuAI, log out of the account (your data is moved to the device) or use Partial Backup, then export again. Your existing database was not replaced.';
+    'This backup was exported from the RisuAI web version (risuai.xyz), so its database is encrypted and can only be opened on risuai.xyz. ' +
+    'Turn on "Save Data in Account" in RisuAI, then use "Import from RisuAI account" in Data Migration. Your existing database was not replaced.';
 
 // decodeRisuSave has lenient fallbacks that can turn random bytes into a
 // msgpack primitive instead of throwing, so the result must also be an object.
@@ -2692,7 +3105,16 @@ async function assertBackupDatabaseDecodable(raw) {
 
 // ─── Shared backup import logic ─────────────────────────────────────────────
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
-async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
+async function importBackupFromSource(dataSource, options) {
+    try {
+        return await importBackupFromSourceUnguarded(dataSource, options);
+    } finally {
+        // However the import ended, the pre-import snapshot rotates normally again.
+        preImportSnapshotKey = null;
+    }
+}
+
+async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null, knownMissingAssets = new Set() } = {}) {
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
     // database.risudat) far exceeds chunk size.
@@ -2715,6 +3137,17 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     const importedSidecarIds = new Set();
     const explicitSidecarMap = new Map();
     const legacyInlayInfoMap = new Map();
+    // Rows a backup replaces wholesale. They are deleted in the final
+    // transaction, and only those the backup did not bring: entries are
+    // committed in BATCH_SIZE batches, so a delete in the first batch survived
+    // a rejection later in the stream (duplicate entry, the encryption marker
+    // upstream writes after every asset, a truncated upload, an undecodable
+    // database) and left the old database without its images and cold items.
+    // Incoming rows overwrite same-named old rows on the way in and stay;
+    // asset names are content hashes and cold ids are UUIDs, so those carry
+    // the same data.
+    const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
+    const importedKeys = new Set();
 
     const stagingDir = path.join(savePath, 'inlays_import_staging');
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
@@ -2722,11 +3155,21 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     await fs.rm(backupInlayDir, { recursive: true, force: true });
     await fs.mkdir(stagingDir, { recursive: true });
 
+    // Entry ids become file names here. Ids are validated before use, and
+    // this check keeps a crafted name from writing outside the staging dir
+    // even if a parser misses one (e.g. "\" separators on Windows).
+    const resolvedStagingDir = path.resolve(stagingDir) + path.sep;
+    function assertInsideStagingDir(filePath) {
+        if (!path.resolve(filePath).startsWith(resolvedStagingDir)) {
+            throw new Error(`Path escapes inlay import staging directory: ${filePath}`);
+        }
+        return filePath;
+    }
     function stagingInlayFilePath(id, ext) {
-        return path.join(stagingDir, `${id}.${normalizeInlayExt(ext)}`);
+        return assertInsideStagingDir(path.join(stagingDir, `${id}.${normalizeInlayExt(ext)}`));
     }
     function stagingSidecarPath(id) {
-        return path.join(stagingDir, `${id}.meta.json`);
+        return assertInsideStagingDir(path.join(stagingDir, `${id}.meta.json`));
     }
     function writeStagingInlayFileSync(id, ext, buffer, info) {
         const normalizedExt = normalizeInlayExt(ext);
@@ -2755,36 +3198,11 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     // Always snapshot the live database right before it is replaced. The
     // default cooldown could skip this when an autosave snapshot landed
     // within the last few minutes, leaving no pre-import copy to restore.
-    createBackupAndRotate({ force: true });
+    preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
     sqliteDb.pragma('synchronous = OFF');
 
     sqliteDb.exec('BEGIN');
-    kvDelPrefix('assets/');
-    kvDelPrefix('inlay/');
-    kvDelPrefix('inlay_thumb/');
-    kvDelPrefix('inlay_meta/');
-    kvDelPrefix('inlay_info/');
-    kvDelPrefix('coldstorage/');
-    // archive/ and archive-meta/ rows are deliberately NOT wiped: the imported
-    // database is inlined and references none of them, and the pre-import
-    // snapshot may still. They become orphan rows for the dashboard purge.
-    // NOTE: plugin-storage/ is NOT cleared here — see the final COMMIT below.
-    // Composer drafts are session/device-local and not carried in the backup;
-    // wipe stale ones so an old snapshot's chats don't resurrect later drafts.
-    kvDelPrefix('drafts/');
-    // Same reasoning as clearExistingData (save-folder import path): wipe stale
-    // remote payloads from the prior user before this backup's contents land.
-    // .bin backups never carry REMOTE blocks today, so the migration won't
-    // resolveRemote on them — but keeping the two import paths consistent
-    // avoids a contamination regression if that ever changes (upstream sync,
-    // plugin-generated buffers, etc.).
-    kvDelPrefix('remotes/');
-    // Allow remote-block migration to re-evaluate against the new database.bin.
-    // (.bin backups themselves never carry REMOTE blocks — legacy msgpack
-    // format only — but a fresh import is a clear "data changed" signal.)
-    kvDel(REMOTE_MIGRATION_MARKER_KEY);
-    clearEntities();
 
     try {
         for await (const chunk of dataSource) {
@@ -2815,6 +3233,11 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
                 const inlaySidecar = parseInlaySidecarBackupName(name);
 
                 if (inlayRaw) {
+                    // parseInlayBackupName only rejects "/"; an id with "\"
+                    // or ".." would escape the staging dir on Windows.
+                    if (!isSafeInlayId(inlayRaw.id)) {
+                        throw new Error(`Invalid inlay backup entry name: ${name}`);
+                    }
                     importedInlayIds.add(inlayRaw.id);
                     if (inlayRaw.ext) {
                         writeStagingInlayFileSync(inlayRaw.id, inlayRaw.ext, data, legacyInlayInfoMap.get(inlayRaw.id) || { ext: inlayRaw.ext, name: inlayRaw.id, type: 'image' });
@@ -2897,6 +3320,7 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
                             )
                             : data;
                         kvSet(storageKey, storageValue);
+                        importedKeys.add(storageKey);
                         assetsRestored += 1;
                         if (storageKey.startsWith('assets/')) {
                             importedAssetKeys.add(storageKey);
@@ -2944,7 +3368,7 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
         const importedDatabase = await assertBackupDatabaseDecodable(pendingDatabase);
         const referencedAssetKeys = collectReferencedAssetKeys(importedDatabase);
         const missingAssetKeys = Array.from(referencedAssetKeys)
-            .filter((key) => !importedAssetKeys.has(key))
+            .filter((key) => !importedAssetKeys.has(key) && !knownMissingAssets.has(key))
             .sort();
         if (missingAssetKeys.length > 0) {
             const sample = missingAssetKeys.slice(0, 3).join(', ');
@@ -2959,16 +3383,29 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
                 writeStagingSidecarSync(id, info);
             }
         }
-        // Backup = full replace, same as assets/. The .bin carries plugin
-        // storage inside database.risudat (export reassembles it there, never
-        // as kv entries), so decodeDatabaseWithPersistentChatIds below
-        // re-splits it. Cleared only in the FINAL transaction, after the
-        // stream validated: entries are committed in BATCH_SIZE batches, so a
-        // delete in the first batch would survive a later truncation failure
-        // and leave the old database.bin with its plugin rows gone. Dropping
-        // the marker with the prefix makes the re-split a first migration
-        // (DB-wins), which is what a full replace means.
+        // A full replace removes old plugin rows and the migration marker.
+        // Do it after stream validation, inside the same transaction as the
+        // database swap, so an interrupted import leaves the old data intact.
         kvDelPrefix(pluginStorage.PREFIX);
+        // See REPLACED_PREFIXES. archive/ and archive-meta/ rows are
+        // deliberately NOT wiped: the imported database is inlined and
+        // references none of them, and the pre-import snapshot may still.
+        // They become orphan rows for the dashboard purge. Composer drafts are
+        // session/device-local and not carried in the backup, so stale ones
+        // go and an old snapshot's chats don't resurrect later drafts. Stale
+        // remote payloads go for the same reason as in clearExistingData
+        // (save-folder import): .bin backups never carry REMOTE blocks today,
+        // but keeping the two import paths consistent avoids a contamination
+        // regression if that ever changes.
+        for (const prefix of REPLACED_PREFIXES) {
+            for (const key of kvList(prefix)) {
+                if (!importedKeys.has(key)) kvDel(key);
+            }
+        }
+        // Allow remote-block migration to re-evaluate against the new
+        // database.bin — a fresh import is a clear "data changed" signal.
+        kvDel(REMOTE_MIGRATION_MARKER_KEY);
+        clearEntities();
         sqliteDb.exec('COMMIT');
     } catch (error) {
         try { sqliteDb.exec('ROLLBACK'); } catch (_) {}
@@ -2978,6 +3415,11 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     } finally {
         sqliteDb.pragma('synchronous = NORMAL');
     }
+
+    // The new database is committed: drop what describes the old one now. A
+    // failure in the inlay swap below throws past the rest of this function,
+    // and a store left behind would be flushed back over the import.
+    invalidateDbCache();
 
     await ensureInlayDir();
     try {
@@ -2996,11 +3438,10 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
         throw swapError;
     }
 
-    invalidateDbCache();
-
     // Trigger cold storage migration now so import result includes failure count.
     const dbRaw = kvGet('database/database.bin');
     let coldStorageFailed = 0;
+    let pluginStorageColdFailed = 0;
     if (dbRaw) {
         const migration = {};
         const dbObj = await decodeDatabaseWithPersistentChatIds(dbRaw, {
@@ -3008,7 +3449,8 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
             migrationResult: migration,
         });
         coldStorageFailed = migration.coldStorageFailed || 0;
-        initChatStore(dbObj);
+        pluginStorageColdFailed = migration.pluginStorageColdFailed || 0;
+        await initChatStoreFromDisk(dbObj);
     }
 
     try {
@@ -3021,7 +3463,10 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
     if (coldStorageFailed > 0) {
         logger.error(`[Backup Import] ${coldStorageFailed} cold storage character(s) could not be restored`);
     }
-    return { assetsRestored, bytesReceived, coldStorageFailed };
+    if (pluginStorageColdFailed > 0) {
+        logger.error(`[Backup Import] ${pluginStorageColdFailed} plugin storage item(s) could not be restored from cold storage`);
+    }
+    return { assetsRestored, bytesReceived, coldStorageFailed, pluginStorageColdFailed };
 }
 
 app.get('/', async (req, res, next) => {
@@ -3147,6 +3592,7 @@ const reverseProxyFunc = async (req, res, next) => {
     // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
     const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
     const idle = createIdleWatchdog(idleMs, timeout.signal);
+    abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
     const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
@@ -3194,7 +3640,16 @@ const reverseProxyFunc = async (req, res, next) => {
         head.delete('content-security-policy');
         head.delete('content-security-policy-report-only');
         head.delete('clear-site-data');
-        head.delete('Cache-Control');
+        // Targets picked by the risu-url header all share the /proxy(2) URL, so
+        // no cache (browser or CDN) may store a relay response for reuse, and
+        // upstream cache headers (Expires, CDN-only ones) must not override that.
+        head.set('Cache-Control', 'private, no-store');
+        head.delete('Expires');
+        head.delete('CDN-Cache-Control');
+        head.delete('Cloudflare-CDN-Cache-Control');
+        head.delete('Surrogate-Control');
+        head.delete('Edge-Control');
+        head.delete('X-Accel-Expires');
         head.delete('Content-Encoding');
         // Node's fetch already decompressed the body, so the upstream
         // (compressed) Content-Length no longer matches and would truncate the
@@ -3215,6 +3670,8 @@ const reverseProxyFunc = async (req, res, next) => {
     }
     catch (err) {
         if (err?.name === 'AbortError') {
+            // The client left; there is no one to send an error to.
+            if (res.destroyed) return;
             if (!res.headersSent) {
                 res.status(504).send({
                     error: idle.idle()
@@ -3259,6 +3716,7 @@ const reverseProxyFunc_get = async (req, res, next) => {
     // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
     const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
     const idle = createIdleWatchdog(idleMs, timeout.signal);
+    abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
     const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
@@ -3284,7 +3742,16 @@ const reverseProxyFunc_get = async (req, res, next) => {
         head.delete('content-security-policy');
         head.delete('content-security-policy-report-only');
         head.delete('clear-site-data');
-        head.delete('Cache-Control');
+        // Targets picked by the risu-url header all share the /proxy(2) URL, so
+        // no cache (browser or CDN) may store a relay response for reuse, and
+        // upstream cache headers (Expires, CDN-only ones) must not override that.
+        head.set('Cache-Control', 'private, no-store');
+        head.delete('Expires');
+        head.delete('CDN-Cache-Control');
+        head.delete('Cloudflare-CDN-Cache-Control');
+        head.delete('Surrogate-Control');
+        head.delete('Edge-Control');
+        head.delete('X-Accel-Expires');
         head.delete('Content-Encoding');
         // Node's fetch already decompressed the body, so the upstream
         // (compressed) Content-Length no longer matches and would truncate the
@@ -3303,6 +3770,8 @@ const reverseProxyFunc_get = async (req, res, next) => {
     }
     catch (err) {
         if (err?.name === 'AbortError') {
+            // The client left; there is no one to send an error to.
+            if (res.destroyed) return;
             if (!res.headersSent) {
                 res.status(504).send({
                     error: idle.idle()
@@ -3394,24 +3863,22 @@ async function hubProxyFunc(req, res) {
     ];
 
     try {
-        let externalURL = '';
-
-        const pathHeader = req.headers['x-risu-node-path'];
-        if (pathHeader) {
-            const decodedPath = decodeURIComponent(pathHeader);
-            externalURL = decodedPath;
-        } else {
-            const pathAndQuery = req.originalUrl.replace(/^\/hub-proxy/, '');
-            externalURL = hubURL + pathAndQuery;
+        const hubOrigin = new URL(hubURL).origin;
+        const pathAndQuery = req.originalUrl.replace(/^\/hub-proxy/, '');
+        const externalURL = new URL(hubURL + pathAndQuery);
+        if (externalURL.origin !== hubOrigin) {
+            res.status(400).send({ error: 'Invalid hub path' });
+            return;
         }
-        
+
         const headersToSend = { ...req.headers };
         delete headersToSend.host;
         delete headersToSend.connection;
         delete headersToSend['content-length'];
         delete headersToSend['x-risu-node-path'];
+        delete headersToSend['risu-auth'];
+        delete headersToSend.cookie;
 
-        const hubOrigin = new URL(hubURL).origin;
         headersToSend.origin = hubOrigin;
 
         //if Authorization header is "Server-Auth, set the token to be Server-Auth
@@ -3444,7 +3911,12 @@ async function hubProxyFunc(req, res) {
         res.status(response.status);
 
         if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
-            const redirectUrl = response.headers.get('location');
+            const redirectUrl = new URL(response.headers.get('location'), externalURL);
+            if (redirectUrl.origin !== hubOrigin) {
+                res.removeHeader('location');
+                res.status(502).send({ error: 'Hub redirected to a different origin' });
+                return;
+            }
             const newHeaders = { ...headersToSend };
             const redirectResponse = await fetch(redirectUrl, {
                 method: req.method,
@@ -3628,7 +4100,40 @@ app.post('/api/token/refresh', async (req, res) => {
 app.get('/api/session/lock-status', async (req, res) => {
     if (!await checkAuth(req, res)) return
     const id = req.headers['x-session-id']
-    res.json({ state: sessionLock.peek(typeof id === 'string' ? id : '') })
+    // During an account import every open page reloads into the import screen.
+    res.json({ state: risuAccountImport.isBlocking() ? 'stale' : sessionLock.peek(typeof id === 'string' ? id : '') })
+})
+
+// "Keep using this tab" from the deactivated dialog: hands the write lock to
+// the id the tab boots with after its reload (session-lock.cjs claim()).
+app.post('/api/session/claim', async (req, res) => {
+    if (!await checkAuth(req, res)) return
+    if (risuAccountImport.isBlocking()) {
+        res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
+        return
+    }
+    const id = req.headers['x-session-id']
+    if (typeof id !== 'string' || id === '') {
+        res.status(400).json({ error: 'Missing session id' })
+        return
+    }
+    if (!sessionLock.claim(id)) {
+        res.status(409).json({ error: 'Session id already in use' })
+        return
+    }
+    // Writes accepted before the claim may still be under way. Answer once
+    // they have landed, so the reload that follows reads them instead of a
+    // copy it would later save over them: it boots as the holder, so no
+    // stale check would stop it. If they take too long, refuse and give the
+    // lock back; the client then keeps its old id and that page stays stale.
+    if (!await whenSessionWritesIdle(() => {})) {
+        sessionLock.unclaim(id)
+        res.status(503).json({ error: 'Earlier writes are still in progress' })
+        return
+    }
+    await queueStorageOperation(async () => {})
+    console.log('[Session] Write lock claimed by user request')
+    res.json({ ok: true })
 })
 
 // ── Session cookie issuance (F-0) ──────────────────────────────────────────
@@ -3638,8 +4143,11 @@ app.post('/api/session', async (req, res) => {
     if (!await checkAuth(req, res)) return
     const clientSessionId = req.headers['x-session-id']
     if (typeof clientSessionId === 'string') {
-        // Registers the boot; takes the lock only if nobody holds it.
-        sessionLock.register(clientSessionId)
+        // Registers the boot; takes the lock only if nobody holds it. The
+        // page reads its data after this answer, so writes still under way
+        // land first; if they take too long, the boot counts as stale.
+        const register = () => sessionLock.register(clientSessionId)
+        if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
         console.log('[Session] Session boot registered')
     }
     const token = nodeCrypto.randomBytes(32).toString('hex')
@@ -3701,6 +4209,34 @@ const THUMB_MAX_SIDE = 320;
 const THUMB_QUALITY = 75;
 const THUMB_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
 
+// wasm-vips runs synchronously on the event loop, so builds are serialized:
+// other requests get served between them, and a request queued behind a build
+// of the same thumbnail finds it cached instead of building it again.
+let thumbnailQueue = Promise.resolve();
+
+async function getInlayThumbnail(id, sourcePath, version) {
+    const thumbPath = getInlayThumbPath(id, version);
+    const readCached = () => fs.readFile(thumbPath).catch(() => null);
+    const cached = await readCached();
+    if (cached) return cached;
+    const build = thumbnailQueue.then(async () => {
+        const fresh = await readCached();
+        if (fresh) return fresh;
+        const thumb = await generateThumbnail(await fs.readFile(sourcePath));
+        const tmpPath = `${thumbPath}.tmp`;
+        try {
+            await fs.mkdir(inlayThumbDir, { recursive: true });
+            await fs.writeFile(tmpPath, thumb);
+            await fs.rename(tmpPath, thumbPath);
+        } finally {
+            await fs.rm(tmpPath, { force: true });
+        }
+        return thumb;
+    });
+    thumbnailQueue = build.catch(() => {});
+    return await build;
+}
+
 async function generateThumbnail(buffer) {
     const vips = await getVips()
     const img = vips.Image.thumbnailBuffer(buffer, THUMB_MAX_SIDE, {
@@ -3743,13 +4279,14 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             if (!sidecar || sidecar.type !== 'image' || !THUMB_IMAGE_EXTS.has(sidecar.ext)) {
                 return res.status(404).end()
             }
-            const file = await readInlayFile(id)
-            if (!file) return res.status(404).set('Cache-Control', 'no-store').end()
-            const etag = `"thumb-${Math.floor(file.mtimeMs)}"`
+            const filePath = await resolveInlayFilePath(id)
+            if (!filePath) return res.status(404).set('Cache-Control', 'no-store').end()
+            const stat = await fs.stat(filePath)
+            const etag = `"thumb-${Math.floor(stat.mtimeMs)}"`
             if (req.headers['if-none-match'] === etag) {
                 return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
             }
-            const thumb = await generateThumbnail(file.buffer)
+            const thumb = await getInlayThumbnail(id, filePath, inlaySourceVersion(stat))
             res.set({
                 'Content-Type': 'image/webp',
                 'Cache-Control': 'public, max-age=31536000, immutable',
@@ -3992,9 +4529,14 @@ app.get('/api/plugin-storage/all', async (req, res, next) => {
             if (closed) return;
             const ok = res.write(JSON.stringify([entry.key, entry.text]) + '\n');
             // Wait for backpressure to clear, but stop if the client went away.
+            // When compressed, the compression middleware forwards 'drain'
+            // listeners to its zlib stream, so remove the listener from the
+            // emitter res.on returned — res.off would leave one behind per
+            // backpressure cycle.
             if (!ok) await new Promise((resolve) => {
-                const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
-                res.once('drain', done);
+                let drainEmitter;
+                const done = () => { drainEmitter.off('drain', done); res.off('close', done); resolve(); };
+                drainEmitter = res.on('drain', done);
                 res.once('close', done);
             });
         }
@@ -4009,10 +4551,7 @@ app.get('/api/remove', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    // Keep legacy clients compatible for non-asset KV maintenance, but reject
-    // a stale writer when the client supplies a session identity. Assets and
-    // remotes are blocked below and must use the server-side cleanup path.
-    if (req.headers['x-session-id'] && !checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
         res.status(400).send({ error:'File path required' });
@@ -4231,7 +4770,21 @@ app.post('/api/write', async (req, res, next) => {
                         return;
                     }
                     await ensureChatStore();
-                    const fullDb = hydrateDatabaseForDisk(incomingDb);
+                    let fullDb = hydrateDatabaseForDisk(incomingDb);
+                    // Same archive-row restore as persistDbCacheWithChats: a
+                    // full write must not land a reactivated character's
+                    // bodiless stubs on disk while its rows hold the bodies.
+                    if (findUnmergedArchivedChats(fullDb).length > 0) {
+                        try {
+                            fullDb = await restoreArchivedChatsForDisk(fullDb, '/api/write');
+                        } catch (error) {
+                            const err = new Error(`write aborted: a deactivated character's archive row is unreadable — ${error?.message || error}`);
+                            recordPersistFailure(err, '/api/write:archive-unreadable');
+                            logger.error(`[Write] ${err.message}`);
+                            res.status(500).json({ error: 'Write aborted: archive row unreadable' });
+                            return;
+                        }
+                    }
 
                     // Mirror the patch-persist guard (persistDbCacheWithChats):
                     // a malformed full-write payload could carry chats with
@@ -4405,8 +4958,18 @@ app.post('/api/patch', async (req, res, next) => {
     // Which step of the patch flow was running when the outer catch fired —
     // without it a bare error name (e.g. RangeError) is undiagnosable.
     let patchStage = 'load';
+    // Stage timings for the client's save dashboard (see saveMetrics.ts).
+    const patchStartedAt = performance.now();
     try {
         await queueStorageOperation(async () => {
+            const timings = { queueMs: Math.round(performance.now() - patchStartedAt) };
+            let stageAt = performance.now();
+            const lap = () => {
+                const now = performance.now();
+                const ms = Math.round(now - stageAt);
+                stageAt = now;
+                return ms;
+            };
             const decodedKey = Buffer.from(filePath, 'hex').toString('utf-8');
 
             // Load database into memory if not already cached
@@ -4479,9 +5042,11 @@ app.post('/api/patch', async (req, res, next) => {
             }
 
             patchStage = 'hash';
+            lap();
             const serverHash = decodedKey === 'database/database.bin'
                 ? databasePatchHashCache.hash(dbCache[filePath]).toString(16)
                 : calculateHash(dbCache[filePath]).toString(16);
+            timings.hashMs = lap();
 
             if (expectedHash !== serverHash) {
                 logger.warn(`[Patch] Hash mismatch for ${decodedKey}: expected=${expectedHash}, server=${serverHash}`);
@@ -4642,6 +5207,7 @@ app.post('/api/patch', async (req, res, next) => {
                 databasePatchHashCache.update(dbCache[filePath], next, patch);
             }
             dbCache[filePath] = next;
+            if (decodedKey === 'database/database.bin') forgetListedChatPosts(next);
             // DB patch is in; now the kv half (see ordering note above).
             applyPluginKvOps();
 
@@ -4650,6 +5216,7 @@ app.post('/api/patch', async (req, res, next) => {
                 clearTimeout(saveTimers[filePath]);
             }
             saveTimers[filePath] = setTimeout(async () => {
+                let failed = false;
                 try {
                     if (decodedKey === 'database/database.bin') {
                         await persistDbCacheWithChats(filePath, decodedKey);
@@ -4677,21 +5244,29 @@ app.post('/api/patch', async (req, res, next) => {
                 } catch (error) {
                     logger.error(`[Patch] Error saving ${decodedKey}:`, error);
                     recordPersistFailure(error, `patch:${decodedKey}`);
+                    failed = true;
                 } finally {
                     delete saveTimers[filePath];
                 }
+                if (failed && decodedKey === 'database/database.bin') retryDatabasePersistLater('patch');
             }, SAVE_INTERVAL);
+
+            timings.applyMs = lap();
 
             // Update ETag after successful patch (based on stripped version)
             patchStage = 'etag';
             if (decodedKey === 'database/database.bin') {
                 dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
             }
+            timings.etagMs = lap();
+            timings.totalMs = Math.round(performance.now() - patchStartedAt);
+            if (lastDbPersistMs !== null) timings.lastPersistMs = lastDbPersistMs;
 
             const responsePayload = {
                 success: true,
                 appliedOperations: result.length + pluginKvOps.length,
                 etag: decodedKey === 'database/database.bin' ? dbEtag : undefined,
+                timings,
             };
             const persistWarning = currentPersistWarning();
             if (persistWarning) {
@@ -4918,6 +5493,13 @@ app.post('/api/assets/bulk-write', async (req, res, next) => {
             res.status(400).send({ error: 'Body must be a JSON array of {key, value}' });
             return;
         }
+        // database.bin goes through /api/write. Written here it would skip
+        // every guard and leave dbCache and the chat store describing the
+        // old one, which the next flush writes back over it.
+        if(entries.some((entry) => entry?.key === DB_BLOB_KEY)){
+            res.status(400).send({ error: 'database/database.bin cannot be written through bulk-write' });
+            return;
+        }
         for(let i = 0; i < entries.length; i += BULK_BATCH){
             const batch = entries.slice(i, i + BULK_BATCH);
             const writeBatch = sqliteDb.transaction(() => {
@@ -5075,7 +5657,7 @@ app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
 });
 
 app.get('/api/backup/export', async (req, res, next) => {
-    if(!await checkAuth(req, res)){ return; }
+    if(!await checkBackupDownloadAuth(req, res)){ return; }
     try {
         // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
         // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
@@ -5268,7 +5850,7 @@ app.post('/api/backup/import/prepare', async (req, res, next) => {
 
 app.post('/api/backup/import', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
 
     if (importInProgress) {
         res.status(409).json({ error: 'Another import is already in progress' });
@@ -5276,11 +5858,15 @@ app.post('/api/backup/import', async (req, res, next) => {
     }
     importInProgress = true;
 
-    // Disable timeouts for large backup uploads
-    const prevRequestTimeout = req.socket.server?.requestTimeout;
+    // Disable timeouts for large backup uploads. Keep the server reference:
+    // when the upload is cut off (client abort, rejection mid-stream) the
+    // finally block runs after req.socket was detached, and reading
+    // req.socket.server there threw and took the whole process down.
+    const httpServer = req.socket.server;
+    const prevRequestTimeout = httpServer?.requestTimeout;
     req.socket.setTimeout(0);
     req.socket.setKeepAlive(true);
-    if (req.socket.server) req.socket.server.requestTimeout = 0;
+    if (httpServer) httpServer.requestTimeout = 0;
 
     // NDJSON streaming keeps the response socket alive during long
     // post-upload work (WAL checkpoint, cold-storage migration). Without it
@@ -5288,6 +5874,7 @@ app.post('/api/backup/import', async (req, res, next) => {
     // and bounce the request back to the client as 502 Bad Gateway.
     const wantsNdjson = String(req.headers['accept'] ?? '').includes('application/x-ndjson');
     let heartbeatTimer = null;
+    const stall = watchUploadStall(req);
 
     try {
         const contentType = String(req.headers['content-type'] ?? '');
@@ -5321,6 +5908,7 @@ app.post('/api/backup/import', async (req, res, next) => {
                 maxBytes: BACKUP_IMPORT_MAX_BYTES,
                 totalBytes,
                 onProgress: (received, total) => {
+                    stall.received();
                     const now = Date.now();
                     if (now - lastProgressWrite < 200) return;
                     lastProgressWrite = now;
@@ -5332,14 +5920,16 @@ app.post('/api/backup/import', async (req, res, next) => {
                 ok: true,
                 assetsRestored: result.assetsRestored,
                 coldStorageFailed: result.coldStorageFailed,
+                pluginStorageColdFailed: result.pluginStorageColdFailed,
             }) + '\n');
             res.end();
         } else {
-            const result = await importBackupFromSource(req, { maxBytes: BACKUP_IMPORT_MAX_BYTES });
+            const result = await importBackupFromSource(req, { maxBytes: BACKUP_IMPORT_MAX_BYTES, onProgress: stall.received });
             res.json({
                 ok: true,
                 assetsRestored: result.assetsRestored,
                 coldStorageFailed: result.coldStorageFailed,
+                pluginStorageColdFailed: result.pluginStorageColdFailed,
             });
         }
     } catch (error) {
@@ -5353,10 +5943,128 @@ app.post('/api/backup/import', async (req, res, next) => {
         }
     } finally {
         if (heartbeatTimer) clearInterval(heartbeatTimer);
+        stall.stop();
         importInProgress = false;
-        if (req.socket.server && prevRequestTimeout !== undefined) {
-            req.socket.server.requestTimeout = prevRequestTimeout;
+        if (httpServer && prevRequestTimeout !== undefined) {
+            httpServer.requestTimeout = prevRequestTimeout;
         }
+    }
+});
+
+// ── RisuAI account import ───────────────────────────────────────────────────
+// Downloads a risuai.xyz account (database, assets, cold storage) to a staging
+// folder, then applies it through importBackupFromSource. Logic lives in
+// risu-account-import.cjs; while an import is started, checkActiveSession
+// refuses every data write. POCKETRISU_RISU_ACCOUNT_URL points tests at a fake
+// account server and POCKETRISU_RISU_ACCOUNT_GAP_MS shortens the pause between
+// account requests there.
+const { createRisuAccountImport, AccountImportError } = require('./risu-account-import.cjs');
+const accountRequestGapMs = Number(process.env.POCKETRISU_RISU_ACCOUNT_GAP_MS);
+const risuAccountImport = createRisuAccountImport({
+    baseUrl: process.env.POCKETRISU_RISU_ACCOUNT_URL || undefined,
+    requestGapMs: process.env.POCKETRISU_RISU_ACCOUNT_GAP_MS && Number.isFinite(accountRequestGapMs) && accountRequestGapMs >= 0 ? accountRequestGapMs : undefined,
+    stagingDir: path.join(savePath, 'account_import_staging'),
+    logger,
+    decodeRisuSave,
+    encodeRisuSaveLegacy,
+    checkDiskSpace,
+    applyEntries: applyRisuAccountEntries,
+});
+
+async function applyRisuAccountEntries(entries, { totalBytes, onProgress, knownMissingAssets }) {
+    if (importInProgress) {
+        throw new AccountImportError('Another import is already in progress', 'ACCOUNT_IMPORT_BUSY', 409);
+    }
+    importInProgress = true;
+    try {
+        // Writes accepted before the import started may still wait in the
+        // storage queue; they run before the swap, not after it. New ones are
+        // refused while the import blocks.
+        await queueStorageOperation(async () => {});
+        const disk = await checkDiskSpace(totalBytes * BACKUP_DISK_HEADROOM);
+        if (!disk.ok) {
+            throw new AccountImportError('Not enough free disk space to apply the import', 'ACCOUNT_DISK_FULL', 507);
+        }
+        try {
+            return await importBackupFromSource(entries, { totalBytes, onProgress, knownMissingAssets });
+        } finally {
+            // Every page loaded before the swap holds the old data in memory.
+            // Also after a failure, which may come after the new data was
+            // committed (inlay folder swap).
+            sessionLock.revokeAll();
+        }
+    } finally {
+        importInProgress = false;
+    }
+}
+
+function sendAccountImportError(res, error, next) {
+    if (error?.code && typeof error.status === 'number') {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+    }
+    next(error);
+}
+
+app.get('/api/risu-account/config', async (req, res) => {
+    if (!await checkAuth(req, res)) { return; }
+    res.json(risuAccountImport.config());
+});
+
+app.get('/api/risu-account/status', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    try {
+        res.json(await risuAccountImport.status());
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/risu-account/prepare', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    if (!checkActiveSession(req, res, { allowDuringAccountImport: true })) return;
+    try {
+        // Reads the account database in the background; the client polls
+        // status for the summary (or the error).
+        risuAccountImport.prepare({ token: req.body?.token, id: req.body?.id });
+        res.json({ ok: true });
+    } catch (error) {
+        sendAccountImportError(res, error, next);
+    }
+});
+
+// The first call starts the import: from then on PocketRisu is blocked until
+// it is applied or cancelled.
+app.post('/api/risu-account/download', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    if (!checkActiveSession(req, res, { allowDuringAccountImport: true })) return;
+    try {
+        res.json(risuAccountImport.startDownload());
+    } catch (error) {
+        sendAccountImportError(res, error, next);
+    }
+});
+
+app.post('/api/risu-account/cancel', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    if (!checkActiveSession(req, res, { allowDuringAccountImport: true })) return;
+    try {
+        await risuAccountImport.cancel();
+        res.json({ ok: true });
+    } catch (error) {
+        sendAccountImportError(res, error, next);
+    }
+});
+
+// Applies a download with missing items once the user accepts them (one
+// without missing items applies by itself). Runs in the background.
+app.post('/api/risu-account/apply', async (req, res, next) => {
+    if (!await checkAuth(req, res)) { return; }
+    if (!checkActiveSession(req, res, { allowDuringAccountImport: true })) return;
+    try {
+        res.json(risuAccountImport.startApply());
+    } catch (error) {
+        sendAccountImportError(res, error, next);
     }
 });
 
@@ -5365,7 +6073,7 @@ app.post('/api/backup/import', async (req, res, next) => {
 // Save current data as a .bin backup file on the server
 app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     try {
         await flushPendingDb();
 
@@ -5523,7 +6231,7 @@ app.get('/api/backup/server/list', async (req, res, next) => {
 // Restore from a server backup file
 app.post('/api/backup/server/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
 
     if (importInProgress) {
         res.status(409).json({ error: 'Another import is already in progress' });
@@ -5576,6 +6284,7 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
             ok: true,
             assetsRestored: result.assetsRestored,
             coldStorageFailed: result.coldStorageFailed,
+            pluginStorageColdFailed: result.pluginStorageColdFailed,
         }) + '\n');
         res.end();
     } catch (error) {
@@ -5618,7 +6327,7 @@ app.delete('/api/backup/server/:filename', async (req, res, next) => {
 
 // Download a server backup file
 app.get('/api/backup/server/download/:filename', async (req, res, next) => {
-    if (!await checkAuth(req, res)) { return; }
+    if (!await checkBackupDownloadAuth(req, res)) { return; }
     try {
         const filename = req.params.filename;
         if (!BACKUP_FILENAME_REGEX.test(filename)) {
@@ -5733,6 +6442,89 @@ function restoreColdStorageCharactersInDb(dbObj) {
     return result;
 }
 
+// Upstream keeps v3 pluginStorage values in cold storage: cad8595a leaves a
+// key -> cold id map in pluginCustomStorage._coldplugin, and 68b5d032c
+// (v2026.10.210+) a _coldpluginIndex pointer to one index item. Fold both back
+// into plain keys so pluginStorage.migrateFromDb moves them into kv (see
+// upstream-plugin-storage.cjs). Cold storage KV entries are never deleted.
+// What cannot be restored is recorded in nodeOnlyPluginStorageRecovery,
+// outside the plugin key space, so a reserved key never reaches a plugin or
+// an export to upstream, where it would be read as a live pointer.
+const PLUGIN_STORAGE_RECOVERY_KEY = 'nodeOnlyPluginStorageRecovery';
+
+function readColdPluginItem(coldId) {
+    try {
+        const entry = readColdStorageJsonEntry(coldId, { migrateLegacy: true });
+        return entry ? entry.coldData : undefined;
+    } catch (err) {
+        logger.error(`[ColdStorage] plugin storage item ${coldId} could not be read:`, err.message);
+        throw err;
+    }
+}
+
+function appendPluginStorageRecovery(dbObj, record) {
+    const existing = Array.isArray(dbObj[PLUGIN_STORAGE_RECOVERY_KEY]) ? dbObj[PLUGIN_STORAGE_RECOVERY_KEY] : [];
+    dbObj[PLUGIN_STORAGE_RECOVERY_KEY] = [...existing, record];
+}
+
+function logPluginStorageRestore(action, result) {
+    if (result.restored > 0) {
+        logger.info(`[ColdStorage] ${action} ${result.restored} plugin storage key(s) from cold storage`);
+    }
+    if (result.failed > 0) {
+        logger.error(`[ColdStorage] ${result.failed} plugin storage item(s) could not be restored; details are kept in ${PLUGIN_STORAGE_RECOVERY_KEY}. Cold storage KV data is preserved.`);
+    }
+}
+
+function restoreColdPluginStorageInDb(dbObj) {
+    const storage = dbObj?.pluginCustomStorage;
+    if (!upstreamPluginStorage.hasReservedKeys(storage)) return null;
+    const resolved = upstreamPluginStorage.resolveUpstreamPluginStorage(storage, {
+        readCold: readColdPluginItem,
+        isPresent: (key) => Object.prototype.hasOwnProperty.call(storage, key),
+        source: 'database',
+    });
+    for (const key of upstreamPluginStorage.RESERVED_KEYS) delete storage[key];
+    for (const [key, value] of resolved.assign) {
+        // defineProperty keeps a "__proto__" key an own property.
+        Object.defineProperty(storage, key, { value, enumerable: true, writable: true, configurable: true });
+    }
+    if (resolved.record) appendPluginStorageRecovery(dbObj, resolved.record);
+    return resolved;
+}
+
+// Builds that did not know the index layout moved upstream's reserved keys
+// into kv as ordinary plugin keys (the pointer string, and _coldplugin
+// breadcrumbs). Resolve them the same way, once: the values already in kv are
+// live and win over the cold copies.
+function recoverLeakedPluginStorageKeys(dbObj) {
+    const leaked = {};
+    for (const key of upstreamPluginStorage.RESERVED_KEYS) {
+        let value = null;
+        try {
+            value = pluginStorage.get(key);
+        } catch (err) {
+            logger.error(`[PluginStorage] Reserved key "${key}" in kv could not be read:`, err.message);
+        }
+        if (value !== null && value !== undefined) leaked[key] = value;
+    }
+    if (Object.keys(leaked).length === 0) return null;
+
+    createBackupAndRotate({ force: true });
+    const present = new Set(pluginStorage.list().map((entry) => entry.key));
+    const resolved = upstreamPluginStorage.resolveUpstreamPluginStorage(leaked, {
+        readCold: readColdPluginItem,
+        isPresent: (key) => present.has(key),
+        source: 'leaked-kv',
+    });
+    sqliteDb.transaction(() => {
+        for (const [key, value] of resolved.assign) pluginStorage.set(key, value);
+        for (const key of Object.keys(leaked)) pluginStorage.remove(key);
+    })();
+    if (resolved.record) appendPluginStorageRecovery(dbObj, resolved.record);
+    return resolved;
+}
+
 function isColdStorageChat(chat) {
     return chat?.message?.[0]?.data?.startsWith(COLD_STORAGE_HEADER);
 }
@@ -5766,6 +6558,43 @@ function restoreColdStorageChat(chat) {
 }
 
 // GET /api/chat-content/:chaId/:chatIndex — retrieve full chat from server
+// ── Chat delta sync ─────────────────────────────────────────────────────────
+// The client may say "I already hold the first N messages, whose prefix
+// fingerprint is F" (x-chat-base-count / x-chat-base-fp). When the stored
+// chat's first N messages fingerprint to the same F, only the rest crosses
+// the wire: a GET returns the chat with message = messages[N:] (response
+// header x-chat-delta-base: N), a POST body carries only messages[N:] and is
+// spliced onto the stored prefix. Anything that does not verify falls back
+// to a full transfer (GET) or a 409 the client answers with a full save
+// (POST) — the delta path never guesses. See chatFingerprint.cjs.
+function readChatDeltaBase(req) {
+    const countHeader = req.headers['x-chat-base-count'];
+    const fp = req.headers['x-chat-base-fp'];
+    if (typeof countHeader !== 'string' || typeof fp !== 'string' || !fp) return null;
+    const count = Number(countHeader);
+    if (!Number.isInteger(count) || count < 1) return null;
+    return { count, fp };
+}
+
+function chatPrefixMatches(chat, base) {
+    const messages = Array.isArray(chat?.message) ? chat.message : null;
+    if (!messages || base.count > messages.length) return false;
+    return prefixFingerprint(messageFingerprints(messages.slice(0, base.count)), base.count) === base.fp;
+}
+
+function sendChatContent(req, res, chat) {
+    // The body depends on the base headers, so a cached response must never
+    // be reused for a request with different ones.
+    res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    const base = readChatDeltaBase(req);
+    if (base && chatPrefixMatches(chat, base)) {
+        res.setHeader('x-chat-delta-base', String(base.count));
+        return res.send(Buffer.from(encodeRisuSaveLegacy({ ...chat, message: chat.message.slice(base.count) })));
+    }
+    return res.send(Buffer.from(encodeRisuSaveLegacy(chat)));
+}
+
 app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     try {
@@ -5782,9 +6611,7 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 if (!restoreColdStorageChat(chat)) {
                     return res.status(500).json({ error: 'Cold storage restore failed' });
                 }
-                const encoded = Buffer.from(encodeRisuSaveLegacy(chat));
-                res.setHeader('Content-Type', 'application/octet-stream');
-                return res.send(encoded);
+                return sendChatContent(req, res, chat);
             }
         }
 
@@ -5806,9 +6633,7 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
         if (!restoreColdStorageChat(chat)) {
             return res.status(500).json({ error: 'Cold storage restore failed' });
         }
-        const encoded = Buffer.from(encodeRisuSaveLegacy(chat));
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.send(encoded);
+        sendChatContent(req, res, chat);
     } catch (error) {
         next(error);
     }
@@ -5842,17 +6667,34 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 
             await ensureChatStore();
 
+            // Delta save: the body holds only the messages after a prefix the
+            // client says the server already has. Splice it onto the stored
+            // chat only when that prefix verifies; otherwise ask for a full
+            // save (the client retries with the whole chat — never an error
+            // the user sees, never a partial write).
+            const deltaBase = readChatDeltaBase(req);
+            if (deltaBase) {
+                const stored = fullChatStore.get(chaId)?.get(expectedChatId);
+                if (!stored || !restoreColdStorageChat(stored) || !Array.isArray(chatData.message) || !chatPrefixMatches(stored, deltaBase)) {
+                    return res.status(409).json({ error: 'Chat delta base does not match', code: 'CHAT_DELTA_BASE_MISMATCH' });
+                }
+                chatData.message = stored.message.slice(0, deltaBase.count).concat(chatData.message);
+            }
+
             // Update fullChatStore
             if (!fullChatStore.has(chaId)) {
                 fullChatStore.set(chaId, new Map());
             }
             fullChatStore.get(chaId).set(expectedChatId, chatData);
+            recordChatPost(chaId, expectedChatId);
 
             // Schedule debounced persist (reuses existing timer mechanism)
             if (saveTimers[DB_HEX_KEY]) {
                 clearTimeout(saveTimers[DB_HEX_KEY]);
             }
             saveTimers[DB_HEX_KEY] = setTimeout(async () => {
+                let failed = false;
+                const cold = !dbCache[DB_HEX_KEY];
                 try {
                     // If dbCache has stripped DB, persist with merged chats
                     if (dbCache[DB_HEX_KEY]) {
@@ -5885,9 +6727,12 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 } catch (error) {
                     logger.error('[ChatContent] Error persisting chat:', error);
                     recordPersistFailure(error, 'chat-content');
+                    failed = true;
                 } finally {
                     delete saveTimers[DB_HEX_KEY];
                 }
+                if (failed && cold) retryColdPersistLater('chat-content');
+                else if (failed) retryDatabasePersistLater('chat-content');
             }, SAVE_INTERVAL);
 
             res.json({ success: true });
@@ -6073,7 +6918,7 @@ app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
 
 app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
     if (importInProgress) {
         res.status(409).json({ error: 'Another import is already in progress' });
         return;
@@ -6082,13 +6927,17 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
 
     req.socket.setTimeout(0);
     req.socket.setKeepAlive(true);
-    const prevRequestTimeout = req.socket.server?.requestTimeout;
-    if (req.socket.server) req.socket.server.requestTimeout = 0;
+    // Same as /api/backup/import: req.socket can be detached by the finally block.
+    const httpServer = req.socket.server;
+    const prevRequestTimeout = httpServer?.requestTimeout;
+    if (httpServer) httpServer.requestTimeout = 0;
+    const stall = watchUploadStall(req);
 
     try {
         const chunks = [];
         let totalSize = 0;
         for await (const chunk of req) {
+            stall.received();
             totalSize += chunk.length;
             if (BACKUP_IMPORT_MAX_BYTES > 0 && totalSize > BACKUP_IMPORT_MAX_BYTES) {
                 res.status(413).json({ error: 'Zip file exceeds max allowed size' });
@@ -6128,9 +6977,10 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     } catch (error) {
         res.status(400).json({ error: error.message || 'Import failed' });
     } finally {
+        stall.stop();
         importInProgress = false;
-        if (req.socket.server && prevRequestTimeout !== undefined) {
-            req.socket.server.requestTimeout = prevRequestTimeout;
+        if (httpServer && prevRequestTimeout !== undefined) {
+            httpServer.requestTimeout = prevRequestTimeout;
         }
     }
 });
@@ -6327,21 +7177,29 @@ function addArchivedCharacterRefs(uncleanable, dbObj) {
 
 // Archive rows the live database no longer points at (re-activated, deleted,
 // or replaced by a backup import). Sizes are logical (chunk-aware).
+// A row just written is referenced by no stub until the client's save lands
+// (a bulk run keeps rows in that state for a whole chunk). Rows this young are
+// never orphans, so a purge in that window cannot delete them.
+const ARCHIVE_ORPHAN_GRACE_MS = process.env.POCKETRISU_ARCHIVE_ORPHAN_GRACE_MS
+    ? Number(process.env.POCKETRISU_ARCHIVE_ORPHAN_GRACE_MS)
+    : 10 * 60 * 1000; // override for tests that purge rows they just wrote
+
 function listOrphanArchiveRows(dbObj) {
     const referenced = referencedArchiveRowIds(dbObj);
     const payloads = [];
     const metas = [];
     let bytes = 0;
+    const youngestOrphan = Date.now() - ARCHIVE_ORPHAN_GRACE_MS;
     for (const key of kvList(ARCHIVE_PREFIX)) {
         const parsed = parseArchiveRowKey(key, ARCHIVE_PREFIX);
-        if (parsed && referenced.has(parsed.rowId)) continue;
+        if (parsed && (referenced.has(parsed.rowId) || parsed.archivedAt > youngestOrphan)) continue;
         const size = kvSize(key) || 0;
         payloads.push({ key, size });
         bytes += size;
     }
     for (const key of kvList(ARCHIVE_META_PREFIX)) {
         const parsed = parseArchiveRowKey(key, ARCHIVE_META_PREFIX);
-        if (parsed && referenced.has(parsed.rowId)) continue;
+        if (parsed && (referenced.has(parsed.rowId) || parsed.archivedAt > youngestOrphan)) continue;
         metas.push(key);
     }
     return { payloads, metas, bytes };
@@ -6358,19 +7216,41 @@ function purgeOrphanArchiveRows(dbObj) {
     return { deleted: orphan.payloads.length, metas: orphan.metas.length, bytes: orphan.bytes };
 }
 
+// A chat the server holds no body for: a `_stub` with nothing in fullChatStore.
+// Bodies are never re-hydrated once lost, so this state is permanent.
+function isBodilessChat(chat) {
+    return !!chat && (chat._stub === true || !Array.isArray(chat.message));
+}
+
+// What a bodiless chat already shows the user: its metadata over no messages.
+function emptyChatFrom(chat) {
+    const { _stub, ...meta } = chat;
+    return { note: '', localLore: [], ...meta, message: [] };
+}
+
 // Full legacy-shaped character for one dbCache entry: chats merged from
-// fullChatStore, asset arrays hydrated from the manifest store. Refuses when
-// any chat body is unavailable — archiving a stub would lose the chat.
-async function hydrateCharacterForArchive(character) {
+// fullChatStore, asset arrays hydrated from the manifest store. A bodiless chat
+// has nothing to archive; it is refused (its name reported) unless the caller
+// accepts storing it as the empty chat it already is.
+async function hydrateCharacterForArchive(character, { acceptLostChats = false } = {}) {
     await ensureChatStore();
-    const full = hydrateDatabaseForDisk({ characters: [character] }).characters[0];
-    const bodiless = (full.chats || []).filter((c) => c && (c._stub === true || !Array.isArray(c.message)));
-    if (bodiless.length > 0) {
-        const err = new Error(`${bodiless.length} chat(s) of "${character.name}" have no body on the server; save them first`);
+    let full = hydrateDatabaseForDisk({ characters: [character] }).characters[0];
+    // A character reactivated earlier may still have its bodies only in its
+    // archive rows.
+    if (full.chats?.some((c) => c && c._stub === true)) {
+        full = (await restoreUnmergedArchivedChats({ characters: [full] })).db.characters[0];
+    }
+    const chats = Array.isArray(full.chats) ? full.chats : [];
+    const lost = chats.filter(isBodilessChat);
+    if (lost.length > 0 && !acceptLostChats) {
+        const err = new Error(`${lost.length} chat(s) of "${character.name}" have no body on the server`);
         err.code = 'ARCHIVE_CHATS_UNAVAILABLE';
+        err.chats = lost.map((c) => (typeof c.name === 'string' ? c.name : ''));
         throw err;
     }
-    return normalizeJSON(full);
+    return normalizeJSON(lost.length > 0
+        ? { ...full, chats: chats.map((c) => (isBodilessChat(c) ? emptyChatFrom(c) : c)) }
+        : full);
 }
 
 // Re-inline deactivated characters into a decoded database (export path).
@@ -6449,6 +7329,81 @@ function findUnmergedArchivedChats(fullDb) {
     return out;
 }
 
+// Fill the bodiless `_stub` chats of live characters that have archive rows
+// from those rows, matched by chat id, newest row first. Such a character
+// came back from the archive without its chats registered in this process
+// (a restart in between, a store rebuild, or a full write from a client).
+// Only chats the server holds no body for are filled, so nothing newer can be
+// overwritten. A chat no row holds has no body anywhere and stays a stub —
+// refusing to persist over it would block every save of the whole database
+// and recover nothing. Throws when a row cannot be read (fail closed).
+// Returns a new database object; `fullDb`'s branches are never mutated.
+async function restoreUnmergedArchivedChats(fullDb) {
+    // Only a stub with no message array lacks its body. A legacy hybrid
+    // (`_stub: true` and a real message array) carries the body itself and
+    // may be newer than any row; initChatStore just drops its flag.
+    const lacksBody = (ch) => !!ch && ch._stub === true && !Array.isArray(ch.message);
+    const result = { db: fullDb, restored: [], unresolved: [] };
+    const characters = Array.isArray(fullDb?.characters) ? fullDb.characters : null;
+    if (!characters) return result;
+    let nextCharacters = null;
+    for (let i = 0; i < characters.length; i++) {
+        const c = characters[i];
+        if (!c?.chaId || !Array.isArray(c.chats) || !c.chats.some(lacksBody)) continue;
+        const rows = listArchivePayloadKeysFor(c.chaId)
+            .map((key) => parseArchiveRowKey(key, ARCHIVE_PREFIX))
+            .filter((row) => row && row.chaId === c.chaId)
+            .sort((a, b) => b.archivedAt - a.archivedAt);
+        if (rows.length === 0) continue;
+        const wanted = new Set(c.chats.filter((ch) => lacksBody(ch) && ch.id).map((ch) => ch.id));
+        const found = new Map();
+        for (const row of rows) {
+            if (found.size === wanted.size) break;
+            const decoded = await decodeArchivePayload(c.chaId, row.archivedAt);
+            for (const chat of decoded?.payload.character.chats || []) {
+                if (chat?.id && wanted.has(chat.id) && !found.has(chat.id) && Array.isArray(chat.message)) {
+                    found.set(chat.id, chat);
+                }
+            }
+        }
+        const chats = c.chats.map((ch) => {
+            if (!lacksBody(ch)) return ch;
+            const body = ch.id ? found.get(ch.id) : undefined;
+            if (!body) {
+                result.unresolved.push(`${c.chaId}/${ch.id || '?'}`);
+                return ch;
+            }
+            result.restored.push(`${c.chaId}/${ch.id}`);
+            return mergeChatStubWithFullChat(ch, body);
+        });
+        if (found.size > 0) {
+            nextCharacters ??= characters.slice();
+            nextCharacters[i] = { ...c, chats };
+        }
+    }
+    if (nextCharacters) result.db = { ...fullDb, characters: nextCharacters };
+    return result;
+}
+
+// Chats already reported as missing from the rows: every later persist sees
+// them again, so each is logged once per process.
+const reportedUnresolvedArchiveChats = new Set();
+
+// persistDbCacheWithChats / /api/write: restore what the archive rows hold
+// and log what they do not. Throws only when a row is unreadable.
+async function restoreArchivedChatsForDisk(fullDb, source) {
+    const r = await restoreUnmergedArchivedChats(fullDb);
+    if (r.restored.length > 0) {
+        logger.info(`[Archive] ${source}: restored ${r.restored.length} chat body(s) from archive rows. sample=[${r.restored.slice(0, 3).join(', ')}]`);
+    }
+    const fresh = r.unresolved.filter((key) => !reportedUnresolvedArchiveChats.has(key));
+    if (fresh.length > 0) {
+        for (const key of fresh) reportedUnresolvedArchiveChats.add(key);
+        logger.warn(`[Archive] ${source}: ${fresh.length} chat(s) of reactivated characters have no body on the server or in their archive rows; kept as-is. sample=[${fresh.slice(0, 3).join(', ')}]`);
+    }
+    return r.db;
+}
+
 function jsonLength(value) {
     try { return JSON.stringify(value).length; } catch { return 0; }
 }
@@ -6457,17 +7412,34 @@ function jsonLength(value) {
 // chat messages. Mirrors INLAY_REF_REGEX in src/ts/process/files/inlays.ts.
 const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
+// Bump when addInlayRefCounts reads more fields: archive index rows counted
+// by an older version are counted again from their payload.
+const INLAY_REFS_VERSION = 2;
+
+// Counts every place a chat keeps an inlay token: each message's text and its
+// other swipes, and the chat's script variables (image-generation triggers
+// store the token there). Mirrors scanLocalInlayReferences in inlays.ts.
 function addInlayRefCounts(refCounts, chats) {
     let messages = 0;
+    const scan = (text) => {
+        if (typeof text !== 'string') return;
+        INLAY_REF_RE.lastIndex = 0;
+        let m;
+        while ((m = INLAY_REF_RE.exec(text)) !== null) {
+            refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
+        }
+    };
     for (const chat of Array.isArray(chats) ? chats : []) {
+        if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
+            for (const value of Object.values(chat.scriptstate)) scan(value);
+        }
         if (!Array.isArray(chat?.message)) continue;
         for (const msg of chat.message) {
             if (typeof msg?.data !== 'string') continue;
             messages++;
-            INLAY_REF_RE.lastIndex = 0;
-            let m;
-            while ((m = INLAY_REF_RE.exec(msg.data)) !== null) {
-                refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
+            scan(msg.data);
+            if (Array.isArray(msg.swipes)) {
+                for (const swipe of msg.swipes) scan(swipe);
             }
         }
     }
@@ -6497,11 +7469,26 @@ app.get('/api/inlays/references', async (req, res, next) => {
             let archived = 0;
             for (const meta of listArchiveMetas()) {
                 archived++;
-                const refs = meta.inlayRefs;
+                let refs = meta.inlayRefs;
                 // Fail closed: an index row without inlay counts cannot vouch
                 // for its chats, and skipping it would under-count.
                 if (!refs || typeof refs !== 'object') {
                     throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+                }
+                if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
+                    // Counted by an older scanner that missed swipes and script
+                    // variables: count again from the payload, once. An
+                    // unreadable payload keeps its old counts, as before.
+                    try {
+                        const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
+                        if (decoded) {
+                            refs = Object.create(null);
+                            addInlayRefCounts(refs, decoded.payload.character.chats);
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                        }
+                    } catch (err) {
+                        logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
+                    }
                 }
                 for (const [id, count] of Object.entries(refs)) {
                     if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
@@ -6516,6 +7503,75 @@ app.get('/api/inlays/references', async (req, res, next) => {
     }
 });
 
+// Write the archive row (and index row) for one live character of `db`,
+// verified by reading it back. The database itself is left alone: the client
+// moves the character to its stub list and saves. Caller holds the storage
+// queue and has flushed pending persists. Resolves to { ok: true, stub } or
+// { ok: false, status, code, error, chats? }.
+async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
+    const character = (Array.isArray(db.characters) ? db.characters : []).find((c) => c?.chaId === chaId);
+    if (!character) {
+        return { ok: false, status: 404, error: 'Character not found', code: 'ARCHIVE_CHARACTER_NOT_FOUND' };
+    }
+    if (archivedStubsOf(db).some((s) => s.chaId === chaId)) {
+        return { ok: false, status: 409, error: 'Character is already deactivated', code: 'ARCHIVE_ALREADY' };
+    }
+    let full;
+    try {
+        full = await hydrateCharacterForArchive(character, { acceptLostChats });
+    } catch (err) {
+        if (err?.code === 'ARCHIVE_CHATS_UNAVAILABLE') {
+            return { ok: false, status: 409, error: err.message, code: err.code, chats: err.chats };
+        }
+        throw err;
+    }
+    // The trash marker lives on the stub (`trashedAt`), never in the row:
+    // a legacy-trashed character migrating into the archive must come
+    // back clean when activated.
+    delete full.trashTime;
+    // New row per deactivation; never overwrite an existing version.
+    let archivedAt = Date.now();
+    while (kvSize(archiveKey(chaId, archivedAt)) || kvGet(archiveMetaKey(chaId, archivedAt))) archivedAt++;
+    const payload = { v: ARCHIVE_FORMAT_VERSION, chaId, archivedAt, character: full };
+    const encoded = Buffer.from(encodeRisuSaveLegacy(payload));
+    kvSet(archiveKey(chaId, archivedAt), encoded);
+    // Read back before anything depends on it: the next step (the client
+    // dropping the character from `characters`) is only safe if this
+    // row decodes to exactly what we hydrated.
+    try {
+        const verified = await decodeArchivePayload(chaId, archivedAt);
+        if (!verified || calculateHash(verified.payload.character) !== calculateHash(full)) {
+            throw new Error('read-back does not match');
+        }
+    } catch (err) {
+        kvDel(archiveKey(chaId, archivedAt));
+        logger.error(`[Archive] verification failed for ${chaId}:`, err?.message || err);
+        return { ok: false, status: 500, error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' };
+    }
+    const { chats: fullChats, ...card } = full;
+    const meta = {
+        v: ARCHIVE_FORMAT_VERSION,
+        chaId,
+        archivedAt,
+        name: typeof full.name === 'string' ? full.name : '',
+        image: typeof full.image === 'string' ? full.image : '',
+        bytes: encoded.length,
+        chatCount: Array.isArray(fullChats) ? fullChats.length : 0,
+        chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
+        cardBytes: jsonLength(card),
+        chatBytes: jsonLength(fullChats),
+        // Same walker as the live sweep, so the two can never disagree
+        // about which fields hold asset references.
+        assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
+        // Inlay references of the archived chats, for /api/inlays/references.
+        inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
+        inlayRefsVersion: INLAY_REFS_VERSION,
+    };
+    kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
+    logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
+    return { ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) };
+}
+
 app.post('/api/characters/:chaId/archive', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
@@ -6529,67 +7585,58 @@ app.post('/api/characters/:chaId/archive', async (req, res, next) => {
             if (!(await loadDbCacheIfMissing())) {
                 return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
             }
+            const result = await writeArchiveRow(dbCache[DB_HEX_KEY], chaId, {
+                acceptLostChats: req.body?.acceptLostChats === true,
+            });
+            if (!result.ok) {
+                const { ok: _ok, status, ...body } = result;
+                return res.status(status).json(body);
+            }
+            res.json({ ok: true, stub: result.stub });
+        });
+    } catch (err) { next(err); }
+});
+
+// Many characters in one request (bulk trash / deactivate from the character
+// manager): pending persists are flushed once for the whole request instead
+// of once per character — each flush rewrites all of database.bin — and each
+// character gets its own result. The client applies the successes to its
+// database and saves after every request, as for a single archive.
+const ARCHIVE_BATCH_MAX = 100;
+app.post('/api/characters/archive-batch', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    const chaIds = req.body?.chaIds;
+    if (!Array.isArray(chaIds) || chaIds.length === 0 || chaIds.length > ARCHIVE_BATCH_MAX
+        || chaIds.some((id) => typeof id !== 'string') || new Set(chaIds).size !== chaIds.length) {
+        return res.status(400).json({ error: `chaIds must be 1-${ARCHIVE_BATCH_MAX} distinct character ids`, code: 'ARCHIVE_BAD_BATCH' });
+    }
+    const acceptLostChats = req.body?.acceptLostChats === true;
+    try {
+        await queueStorageOperation(async () => {
+            await flushPendingDb();
+            if (!(await loadDbCacheIfMissing())) {
+                return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
+            }
             const db = dbCache[DB_HEX_KEY];
-            const character = (Array.isArray(db.characters) ? db.characters : []).find((c) => c?.chaId === chaId);
-            if (!character) {
-                return res.status(404).json({ error: 'Character not found', code: 'ARCHIVE_CHARACTER_NOT_FOUND' });
-            }
-            if (archivedStubsOf(db).some((s) => s.chaId === chaId)) {
-                return res.status(409).json({ error: 'Character is already deactivated', code: 'ARCHIVE_ALREADY' });
-            }
-            let full;
-            try {
-                full = await hydrateCharacterForArchive(character);
-            } catch (err) {
-                if (err?.code === 'ARCHIVE_CHATS_UNAVAILABLE') {
-                    return res.status(409).json({ error: err.message, code: err.code });
+            const results = [];
+            for (const chaId of chaIds) {
+                if (!isArchivableChaId(chaId)) {
+                    results.push({ chaId, ok: false, error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
+                    continue;
                 }
-                throw err;
-            }
-            // The trash marker lives on the stub (`trashedAt`), never in the row:
-            // a legacy-trashed character migrating into the archive must come
-            // back clean when activated.
-            delete full.trashTime;
-            // New row per deactivation; never overwrite an existing version.
-            let archivedAt = Date.now();
-            while (kvSize(archiveKey(chaId, archivedAt)) || kvGet(archiveMetaKey(chaId, archivedAt))) archivedAt++;
-            const payload = { v: ARCHIVE_FORMAT_VERSION, chaId, archivedAt, character: full };
-            const encoded = Buffer.from(encodeRisuSaveLegacy(payload));
-            kvSet(archiveKey(chaId, archivedAt), encoded);
-            // Read back before anything depends on it: the next step (the client
-            // dropping the character from `characters`) is only safe if this
-            // row decodes to exactly what we hydrated.
-            try {
-                const verified = await decodeArchivePayload(chaId, archivedAt);
-                if (!verified || calculateHash(verified.payload.character) !== calculateHash(full)) {
-                    throw new Error('read-back does not match');
+                try {
+                    const { status: _status, ...result } = await writeArchiveRow(db, chaId, { acceptLostChats });
+                    results.push({ chaId, ...result });
+                } catch (error) {
+                    // One unreadable character must not cost the others their
+                    // results: a row it may have left stays unreferenced (and
+                    // young rows are never purged), the character stays active.
+                    logger.error(`[Archive] batch: ${chaId} failed:`, error?.message || error);
+                    results.push({ chaId, ok: false, code: 'ARCHIVE_FAILED', error: String(error?.message || error) });
                 }
-            } catch (err) {
-                kvDel(archiveKey(chaId, archivedAt));
-                logger.error(`[Archive] verification failed for ${chaId}:`, err?.message || err);
-                return res.status(500).json({ error: `Archive verification failed: ${err?.message || err}`, code: 'ARCHIVE_VERIFY_FAILED' });
             }
-            const { chats: fullChats, ...card } = full;
-            const meta = {
-                v: ARCHIVE_FORMAT_VERSION,
-                chaId,
-                archivedAt,
-                name: typeof full.name === 'string' ? full.name : '',
-                image: typeof full.image === 'string' ? full.image : '',
-                bytes: encoded.length,
-                chatCount: Array.isArray(fullChats) ? fullChats.length : 0,
-                chatIds: (Array.isArray(fullChats) ? fullChats : []).map((c) => c?.id).filter((id) => typeof id === 'string'),
-                cardBytes: jsonLength(card),
-                chatBytes: jsonLength(fullChats),
-                // Same walker as the live sweep, so the two can never disagree
-                // about which fields hold asset references.
-                assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
-                // Inlay references of the archived chats, for /api/inlays/references.
-                inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
-            };
-            kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
-            logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
-            res.json({ ok: true, stub: buildArchivedCharacterStub(full, { archivedAt, bytes: encoded.length }) });
+            res.json({ ok: true, results });
         });
     } catch (err) { next(err); }
 });
@@ -6631,6 +7678,25 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
             }
             const full = decoded.payload.character;
             assignMissingChatIds({ characters: [full] });
+            // The browser keeps every chaId and chat id unique across the
+            // database and renames a returning chat whose id another chat took
+            // meanwhile — away from its body. Rename here instead, where the
+            // body moves with it (the row itself is left unchanged).
+            const liveIds = new Set();
+            for (const c of Array.isArray(db.characters) ? db.characters : []) {
+                if (c?.chaId) liveIds.add(c.chaId);
+                for (const ch of Array.isArray(c?.chats) ? c.chats : []) if (ch?.id) liveIds.add(ch.id);
+            }
+            const ownIds = new Set([chaId]);
+            for (const chat of full.chats) {
+                if (!chat || typeof chat !== 'object') continue;
+                if (!chat.id || liveIds.has(chat.id) || ownIds.has(chat.id)) {
+                    const next = nodeCrypto.randomUUID();
+                    logger.warn(`[Archive] activate ${chaId}: chat id ${chat.id || '(none)'} is taken; renamed to ${next}`);
+                    chat.id = next;
+                }
+                ownIds.add(chat.id);
+            }
             await ensureChatStore();
             const charChats = new Map();
             for (const chat of full.chats) {
@@ -6638,6 +7704,7 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
                 charChats.set(chat.id, chat);
             }
             fullChatStore.set(chaId, charChats);
+            pendingActivations.set(chaId, archivedAt);
             // Client view: chats as stubs, asset array as a manifest descriptor.
             // `reconcile` reuses the live manifest when the content is unchanged.
             const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
@@ -6775,17 +7842,46 @@ function collectPluginStorageAssetRefs() {
 
 // The persisted blob is currently hydrated for upstream compatibility, but
 // manifests are authoritative for the lazy client view and will remain so
-// after a future slim-database cutover. Union live manifest paths so a
-// partial/stripped object (the warm dbCache always is) can never make
-// referenced assets look orphaned. Throws when a manifest fails to verify —
-// callers must then refuse to purge / report the count as unavailable.
-function addLiveManifestRefs(uncleanable) {
-    for (const descriptor of assetManifestStore.listLiveDescriptors()) {
-        const verified = assetManifestStore.verifyManifest(descriptor.id);
+// after a future slim-database cutover. Union the manifests of the owners
+// `dbObj` still has, so a partial/stripped object (the warm dbCache always is)
+// can never make referenced assets look orphaned. Live rows are never deleted
+// when an owner goes away, so unioning every live row kept a deleted module's
+// or character's assets referenced forever; an owner whose array is empty
+// references nothing either. Per owner both the descriptor it carries and its
+// current live pointer count (a stale descriptor must not under-count).
+// Deactivated characters are covered by addArchivedCharacterRefs. Throws when
+// a manifest fails to verify — callers must then refuse to purge / report the
+// count as unavailable.
+function addLiveManifestRefs(uncleanable, dbObj) {
+    const manifestIds = new Set();
+    const addOwner = (kind, ownerId, descriptor, inlineItems) => {
+        const hasDescriptor = !!descriptor && typeof descriptor.id === 'string';
+        if (!hasDescriptor && !(Array.isArray(inlineItems) && inlineItems.length > 0)) return;
+        if (hasDescriptor) manifestIds.add(descriptor.id);
+        const live = assetManifestStore.getLiveDescriptor(kind, ownerId);
+        if (live) manifestIds.add(live.id);
+    };
+    (Array.isArray(dbObj?.modules) ? dbObj.modules : []).forEach((module, index) => {
+        if (!module) return;
+        addOwner('module', module.assetManifest?.ownerId || moduleOwnerId(module, index), module.assetManifest, module.assets);
+    });
+    (Array.isArray(dbObj?.characters) ? dbObj.characters : []).forEach((character, index) => {
+        if (!character) return;
+        addOwner('character', character.additionalAssetManifest?.ownerId || characterOwnerId(character, index),
+            character.additionalAssetManifest, character.additionalAssets);
+    });
+    (Array.isArray(dbObj?.personas) ? dbObj.personas : []).forEach((persona, index) => {
+        const embedded = persona?.embeddedModule;
+        if (!embedded) return;
+        addOwner('persona-module', embedded.assetManifest?.ownerId || personaOwnerId(persona, index),
+            embedded.assetManifest, embedded.assets);
+    });
+    for (const id of manifestIds) {
+        const verified = assetManifestStore.verifyManifest(id);
         if (!verified.ok) {
-            throw new Error(`Asset manifest verification failed: ${descriptor.id} (${verified.error})`);
+            throw new Error(`Asset manifest verification failed: ${id} (${verified.error})`);
         }
-        for (const item of assetManifestStore.loadItems(descriptor.id) || []) {
+        for (const item of assetManifestStore.loadItems(id) || []) {
             const basename = statsBasename(item?.[1]);
             if (basename) uncleanable.add(basename);
         }
@@ -6884,41 +7980,72 @@ function decodeRemoteMetaLastUsed(raw) {
     }
 }
 
+// A new install keeps the client's boot placeholder `{}` on disk until the
+// first change is saved, so the database has no character list yet. That is
+// not a bad decode, but it is only safe to treat as "nothing to do" while no
+// row the sweep could delete exists: with any present, a missing character
+// list still means we cannot tell what is referenced, so the sweep refuses.
+function isNewSaveWithNothingToSweep(dbObj, { includeAssets, includeRemotes, assets }) {
+    if (!dbObj || typeof dbObj !== 'object' || Array.isArray(dbObj) || 'characters' in dbObj) return false;
+    if (includeAssets && assets.length > 0) return false;
+    if (includeRemotes && kvList('remotes/').length > 0) return false;
+    return true;
+}
+
+const EMPTY_ASSET_SWEEP = Object.freeze({ ok: true, deleted: 0, assetsDeleted: 0, remotesDeleted: 0, bytes: 0, scanned: 0 });
+
 async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemotes = false, checkpointLabel = 'AssetSweep' } = {}) {
-    await flushPendingDb();
-    const raw = kvGet(DB_BLOB_KEY);
-    if (!raw) return { error: 'No database blob' };
-    const dbObj = await decodeRisuSave(raw);
-    if (!dbObj || !Array.isArray(dbObj.characters)) return { error: 'Database decode failed' };
+    let dbObj;
+    // updated_at is stored after the value BLOB, so reading it walks the whole
+    // value's overflow pages — for every asset that took minutes on a large
+    // library (#102). Only unreferenced candidates need it; it is read below.
+    const assets = includeAssets ? kvListWithSizes('assets/') : [];
+    const uncleanable = new Set();
+    if (includeAssets) {
+        await flushPendingDb();
+        const raw = kvGet(DB_BLOB_KEY);
+        if (!raw) return { error: 'No database blob' };
+        dbObj = await decodeRisuSave(raw);
+        if (isNewSaveWithNothingToSweep(dbObj, { includeAssets, includeRemotes, assets })) return { ...EMPTY_ASSET_SWEEP };
+        if (!dbObj || !Array.isArray(dbObj.characters)) return { error: 'Database decode failed' };
 
-    const uncleanable = buildUncleanableSet(dbObj);
-    const assets = includeAssets ? kvListWithSizesAndUpdatedAt('assets/') : [];
+        for (const bn of buildUncleanableSet(dbObj)) uncleanable.add(bn);
+        try {
+            addLiveManifestRefs(uncleanable, dbObj);
+        } catch (error) {
+            return { error: `Manifest reference scan failed — refusing to purge: ${error?.message || error}` };
+        }
+        try {
+            addArchivedCharacterRefs(uncleanable, dbObj);
+        } catch (error) {
+            return { error: `Deactivated-character reference scan failed — refusing to purge: ${error?.message || error}` };
+        }
 
-    try {
-        addLiveManifestRefs(uncleanable);
-    } catch (error) {
-        return { error: `Manifest reference scan failed — refusing to purge: ${error?.message || error}` };
+        // A walker that returns nothing while assets exist means the decode
+        // produced a shape we do not understand — every asset would look orphaned.
+        // Refuse rather than delete the library. Checked before plugin-storage refs
+        // are unioned in so those can't mask a bad walk.
+        if (uncleanable.size === 0 && assets.length > 0) {
+            return { error: 'Reference scan produced no references — refusing to purge' };
+        }
+        for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
+    } else {
+        // Remote-only sweep (the boot auto-sweep with asset cleanup off): it
+        // needs only the live and deactivated chaIds. The stripped dbCache
+        // holds both and is at least as fresh as disk, so skip the flush,
+        // the full blob decode and every asset reference scan — on a large
+        // save those ran inside the storage queue and held up saves at boot.
+        if (!(await loadDbCacheIfMissing())) return { error: 'No database blob' };
+        dbObj = dbCache[DB_HEX_KEY];
+        if (isNewSaveWithNothingToSweep(dbObj, { includeAssets, includeRemotes, assets })) return { ...EMPTY_ASSET_SWEEP };
+        if (!dbObj || !Array.isArray(dbObj.characters)) return { error: 'Database decode failed' };
     }
-    try {
-        addArchivedCharacterRefs(uncleanable, dbObj);
-    } catch (error) {
-        return { error: `Deactivated-character reference scan failed — refusing to purge: ${error?.message || error}` };
-    }
-
-    // A walker that returns nothing while assets exist means the decode
-    // produced a shape we do not understand — every asset would look orphaned.
-    // Refuse rather than delete the library. Checked before plugin-storage refs
-    // are unioned in so those can't mask a bad walk.
-    if (uncleanable.size === 0 && assets.length > 0) {
-        return { error: 'Reference scan produced no references — refusing to purge' };
-    }
-    for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
 
     const now = Date.now();
     const assetVictims = includeAssets
         ? assets.filter((it) => {
             if (uncleanable.has(statsBasename(it.key))) return false;
-            if (assetGraceMs > 0 && now - Number(it.updated_at || 0) <= assetGraceMs) return false;
+            if (assetGraceMs > 0 && now - Number(kvGetUpdatedAt(it.key) || 0) <= assetGraceMs) return false;
             return true;
         })
         : [];
@@ -6930,7 +8057,7 @@ async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemot
         const characterIds = new Set(dbObj.characters.map((v) => v?.chaId).filter(Boolean));
         // A deactivated character still owns its remote cache.
         for (const stub of archivedStubsOf(dbObj)) characterIds.add(stub.chaId);
-        const remoteRows = kvListWithSizesAndUpdatedAt('remotes/');
+        const remoteRows = kvListWithSizes('remotes/');
         const remoteByKey = new Map(remoteRows.map((it) => [it.key, it]));
         for (const it of remoteRows) {
             if (it.key.endsWith('.meta')) continue;
@@ -6947,7 +8074,7 @@ async function computeAssetSweep({ includeAssets, assetGraceMs = 0, includeRemot
                 continue;
             }
             const lastUsed = decodeRemoteMetaLastUsed(kvGet(metaKey));
-            const newestUse = Math.max(Number(it.updated_at || 0), lastUsed ?? 0);
+            const newestUse = Math.max(Number(kvGetUpdatedAt(it.key) || 0), lastUsed ?? 0);
             if (now - newestUse > AUTO_SWEEP_GRACE_MS) {
                 remoteVictims.push(it);
                 remoteVictims.push(meta);
@@ -7099,8 +8226,9 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
         const backupKeys = kvList(DB_BACKUP_PREFIX);
         let backupTotal = 0;
         let backupOldest = null, backupNewest = null;
+        const pluginSize = snapshotPluginSizer();
         for (const k of backupKeys) {
-            const sz = (kvSize(k) || 0) + snapshotPluginBytes(k);
+            const sz = (kvSize(k) || 0) + (isSnapshotKey(k) ? pluginSize(k).bytes : 0);
             backupTotal += sz;
             const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
             if (Number.isFinite(tsRaw)) {
@@ -7174,7 +8302,7 @@ app.get('/api/db/stats', dashboardStatsRouteLimiter, async (req, res, next) => {
         if (stripped && Array.isArray(stripped.characters)) {
             try {
                 const uncleanable = buildUncleanableSet(stripped);
-                addLiveManifestRefs(uncleanable);
+                addLiveManifestRefs(uncleanable, stripped);
                 addArchivedCharacterRefs(uncleanable, stripped);
                 for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
                 for (const it of kvListWithSizes('assets/')) {
@@ -7333,7 +8461,7 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
         let orphan = { count: 0, totalSize: 0, available: false };
         try {
             const uncleanable = buildUncleanableSet(dbObj);
-            addLiveManifestRefs(uncleanable);
+            addLiveManifestRefs(uncleanable, dbObj);
             addArchivedCharacterRefs(uncleanable, dbObj);
             for (const bn of collectPluginStorageAssetRefs()) uncleanable.add(bn);
             let orphanCount = 0, orphanTotal = 0;
@@ -7454,7 +8582,7 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
 
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
@@ -7511,7 +8639,7 @@ app.post('/api/db/optimize', async (req, res, next) => {
 
 app.post('/api/db/wal-checkpoint', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const walFilePath = path.join(saveDir, 'risuai.db-wal');
@@ -7593,6 +8721,7 @@ app.put('/api/db/snapshots/limits', async (req, res, next) => {
 app.get('/api/db/snapshots', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
+        const pluginSize = snapshotPluginSizer();
         const out = listSnapshotKeys().map((key) => {
             const tsRaw = parseInt(key.slice(DB_BACKUP_PREFIX.length, -4), 10);
             const ts = Number.isFinite(tsRaw) ? tsRaw * 100 : null;
@@ -7602,7 +8731,7 @@ app.get('/api/db/snapshots', async (req, res, next) => {
             // (kvSize reassembles via the manifest; the marker's 13 bytes are not
             // what a user wants to see for a full backup.) Trimming still sizes by
             // snapshotFootprint in db.cjs, so this display change can't over-trim.
-            return { key, size: (kvSize(key) || 0) + snapshotPluginBytes(key), timestamp: ts };
+            return { key, size: (kvSize(key) || 0) + pluginSize(key).bytes, timestamp: ts };
         }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
         res.json({ snapshots: out });
     } catch (err) { next(err); }
@@ -7639,11 +8768,24 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
         if (!blob) {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
+        let snapshotMissing = false;
         await queueStorageOperation(async () => {
-            // Drain any pending debounced persist first — same pattern as
-            // /api/db/optimize. Without this, an in-flight save could land
-            // after kvCopyValue and overwrite the restored snapshot.
-            await flushPendingDb();
+            restoringSnapshotKey = key;
+            try {
+                // Drain any pending debounced persist first — same pattern as
+                // /api/db/optimize. Without this, an in-flight save could land
+                // after kvCopyValue and overwrite the restored snapshot.
+                await flushPendingDb();
+            } finally {
+                restoringSnapshotKey = null;
+            }
+            // A delete may have run while this waited in the queue. Copying a
+            // missing snapshot is a silent no-op that would still wipe the
+            // live plugin storage below, so stop here instead.
+            if (kvSize(key) === null) {
+                snapshotMissing = true;
+                return;
+            }
             // Blob and plugin rows come back together: the live plugin set is
             // replaced by exactly the snapshot's (empty for a pre-split
             // snapshot, whose data the decode below re-splits from the blob).
@@ -7651,6 +8793,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
                 kvCopyValue(key, DB_BLOB_KEY);
                 pluginStorage.restoreFrom(snapshotPluginId(key));
             })();
+            // The flush above may have left one snapshot over the limits
+            // while the restored one was protected.
+            trimSnapshotsToLimits();
             invalidateDbCache();
             // Snapshot may pre-date the remote-block migration. Clear the marker
             // so migrateRemoteBlocksIfNeeded re-evaluates against the restored
@@ -7667,7 +8812,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
                     const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
                         createBackup: false,
                     });
-                    initChatStore(dbObj);
+                    await initChatStoreFromDisk(dbObj);
                     // Migration may have rewritten database.bin — etag must
                     // reflect the post-migration bytes the next /api/read sends.
                     const finalRaw = kvGet(DB_BLOB_KEY);
@@ -7677,6 +8822,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
                 logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
             }
         });
+        if (snapshotMissing) {
+            return res.status(404).json({ error: 'Snapshot not found' });
+        }
         res.json({ ok: true });
     } catch (err) { next(err); }
 });
@@ -8124,6 +9272,10 @@ app.post('/api/self-update', async (req, res) => {
             for (const e of newEntries) {
                 if (skipMove.has(e)) continue;
                 const dest = path.join(appDir, e);
+                // Phase 1 left the keep entries in place, so the rm below would
+                // delete them: an older release shipped an empty backups/ (left by
+                // the build's boot test) and replaced the user's server backups.
+                if (keep.has(e) && existsSync(dest)) continue;
                 await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
                 await moveAcrossVolumes(path.join(sourceDir, e), dest);
                 moved.push(e);
@@ -8426,10 +9578,19 @@ app.post('/api/tunnel/stop', async (req, res) => {
 });
 
 // ─── Express error middleware — must be registered after all routes ─────────
+// A counted write whose route failed is over, even when no answer goes out
+// (checkActiveSession).
+app.use((err, req, res, next) => {
+    res.locals.endSessionWrite?.();
+    next(err);
+});
 app.use(expressErrorMiddleware);
 app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    res.status(500).json({ error: err?.message || 'internal server error' });
+    // Body parsers reject an oversized body with type 'entity.too.large'; keep
+    // its 413 so the client can show the size message instead of a generic one.
+    const status = err?.type === 'entity.too.large' ? 413 : 500;
+    res.status(status).json({ error: err?.message || 'internal server error' });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -8493,8 +9654,10 @@ async function startServer() {
     }
 }
 
-// Graceful shutdown: flush pending patches and checkpoint WAL before exit
-for (const sig of ['SIGTERM', 'SIGINT']) {
+// Graceful shutdown: flush pending patches and checkpoint WAL before exit.
+// SIGHUP comes when the window or terminal closes (Windows console, Termux
+// session); without a listener Node dies on it at once, even under nohup.
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();

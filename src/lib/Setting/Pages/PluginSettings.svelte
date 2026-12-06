@@ -1,5 +1,6 @@
 <script lang="ts">
-    import { PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon } from "@lucide/svelte";
+    import { PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon, CloudDownloadIcon } from "@lucide/svelte";
+    import { protonImportDialogOpen } from "src/ts/proton/protonImport";
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
@@ -7,6 +8,7 @@
     import FolderedList, { type FolderedItemPlacement } from "src/lib/UI/FolderedList.svelte";
     import { alertConfirm, alertMd, alertSelect, notifySuccess } from "src/ts/alert";
     import { TriangleAlert } from '@lucide/svelte';
+    import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
 
     import { DBState, hotReloading } from "src/ts/stores.svelte";
     import { checkPluginUpdate, importPlugin, loadPlugins, updatePlugin } from "src/ts/plugins/plugins.svelte";
@@ -108,7 +110,10 @@
 </script>
 
 <SettingPage title={language.plugin}>
-<span class="text-draculared text-xs mb-4">{language.pluginWarn}</span>
+<ShAlert variant="warning" className="mb-4">
+    {#snippet icon()}<TriangleAlert />{/snippet}
+    {language.pluginWarn}
+</ShAlert>
 
 <FolderedList
     folders={DBState.db.pluginFolders ?? []}
@@ -123,6 +128,7 @@
 >
     {#snippet actions()}
         <ShButton size="sm" onclick={() => importPlugin()}><HardDriveUploadIcon />{language.pluginImport}</ShButton>
+        <ShButton size="sm" variant="outline" onclick={() => protonImportDialogOpen.set(true)} title={language.protonImport} aria-label={language.protonImport}><CloudDownloadIcon /></ShButton>
         <ShButton size="sm" variant="outline" onclick={openDevTools} title={language.pluginDevTools}><CodeXmlIcon /></ShButton>
     {/snippet}
     {#snippet itemContent(index)}

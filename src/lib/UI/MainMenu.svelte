@@ -7,8 +7,12 @@
     import GithubIcon from "./GithubIcon.svelte";
     import { getVersionString, openURL } from "src/ts/globalApi.svelte";
     import { language } from "src/lang";
-    import { getRisuHub, hubAdditionalHTML } from "src/ts/characterCards";
+    import { getRisuHub, hubAdditionalHTML, type hubType } from "src/ts/characterCards";
     import RisuHubIcon from "./Realm/RealmHubIcon.svelte";
+    import RisuHubIconSkeleton from "./Realm/RealmHubIconSkeleton.svelte";
+    import RealmBannerSkeleton from "./Realm/RealmBannerSkeleton.svelte";
+    import RealmTosGate from "./Realm/RealmTosGate.svelte";
+    import { risuTosAccepted } from "src/ts/alert";
     import Title from "./Title.svelte";
     import { updateInfoStore, updatePopupStore } from "src/ts/update";
     import { publicStatsStore } from "src/ts/publicStats";
@@ -17,6 +21,50 @@
     import ShButton from "./GUI/ShButton.svelte";
 
     let realmOpen = $state(!DBState.db.hideRealm);
+
+    // The home screen is often only passed through: on a phone the user opens
+    // the app and goes straight into a chat. Ask the hub for its cards only
+    // once home has stayed up for a moment, so its full-size card images (up
+    // to a few MB) do not compete with the chat body on a slow remote link.
+    const HUB_LOAD_DELAY_MS = 1500;
+    let hubReady = $state(false);
+    $effect(() => {
+      const timer = setTimeout(() => { hubReady = true; }, HUB_LOAD_DELAY_MS);
+      return () => clearTimeout(timer);
+    });
+
+    // The home screen only previews the hub: a fixed number of cards, so the space can be
+    // reserved before the list arrives. "Get More" opens the full list.
+    const realmPreviewCount = 6
+
+    // The preview and the full list behind "Get More" start from the same request, so it is
+    // made once and shared. It is asked again when it gets old or the blocked creators change,
+    // and a failed load is never kept.
+    const realmListMaxAge = 5 * 60 * 1000
+    let realmList: { key: string, time: number, promise: Promise<hubType[]> } | null = null
+
+    function loadRealmList(){
+        const key = JSON.stringify(DBState.db.blockedRealmCreators ?? [])
+        if(!realmList || realmList.key !== key || Date.now() - realmList.time > realmListMaxAge){
+            const entry = {
+                key,
+                time: Date.now(),
+                promise: getRisuHub({
+                    search: '',
+                    page: 0,
+                    nsfw: false,
+                    sort: 'recommended'
+                })
+            }
+            entry.promise.then((charas) => {
+                if(charas.length === 0 && realmList === entry){
+                    realmList = null
+                }
+            })
+            realmList = entry
+        }
+        return realmList.promise
+    }
 
     const fmtMB = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
 
@@ -72,7 +120,7 @@
           </ShButton>
         </div>
       {/if}
-      {#if $dbTransferSizeStore.overLimit && !$transferSizeWarningDismissed}
+      {#if $dbTransferSizeStore.overLimit && DBState.db.nodeOnlyTransferSizeWarning !== false && !$transferSizeWarningDismissed}
         <div class="mt-4 w-full bg-yellow-900/30 border border-yellow-700/40 rounded-md px-4 py-3 flex items-center justify-between gap-3 flex-wrap text-yellow-300">
           <div class="flex items-start gap-2.5 min-w-0 flex-1">
             <TriangleAlertIcon class="size-4 shrink-0 mt-0.5 text-yellow-400" />
@@ -126,17 +174,26 @@
         aria-hidden={!realmOpen}
         inert={!realmOpen}
       >
-        {#if realmOpen}
-          {#await getRisuHub({
-                search: '',
-                page: 0,
-                nsfw: false,
-                sort: 'recommended'
-            }) then charas}
+        {#if realmOpen && !$risuTosAccepted}
+          <RealmTosGate />
+        {:else if realmOpen}
+          <!-- The skeleton also holds the space during the load delay, so nothing below jumps -->
+          {#if !hubReady}
+            <RealmBannerSkeleton />
+            <div class="w-full flex gap-4 p-2 flex-wrap justify-center">
+                <RisuHubIconSkeleton count={realmPreviewCount} />
+            </div>
+          {:else}
+          {#await loadRealmList()}
+            <RealmBannerSkeleton />
+            <div class="w-full flex gap-4 p-2 flex-wrap justify-center">
+                <RisuHubIconSkeleton count={realmPreviewCount} />
+            </div>
+          {:then charas}
             {#if charas.length > 0}
               {@html hubAdditionalHTML}
               <div class="w-full flex gap-4 p-2 flex-wrap justify-center">
-                  {#each charas as chara}
+                  {#each charas.slice(0, realmPreviewCount) as chara}
                       <RisuHubIcon onClick={() => {
                         $OpenRealmStore = true
                         if(DBState.db.realmDirectOpen){
@@ -149,6 +206,7 @@
               <div class="text-textcolor2">Failed to load {language.hub}...</div>
             {/if}
           {/await}
+          {/if}
         {/if}
       </div>
       <div class="mt-4 mb-4 w-full border-t border-t-selected"></div>
@@ -216,7 +274,11 @@
             <ArrowLeft/>
           </button>
         </div>
-        <Hub />
+        {#if $risuTosAccepted}
+          <Hub initialList={loadRealmList()} />
+        {:else}
+          <RealmTosGate />
+        {/if}
       {/if}
   </div>
 </div>

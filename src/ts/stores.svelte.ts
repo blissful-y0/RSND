@@ -1,4 +1,5 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
+import { untrack } from "svelte";
 import { MEMORY_PRESET_DEFAULT, MEMORY_PRESET_OFF, getMemoryPreset, resolveMemoryPresetId, setChatMemoryPreset } from './process/memory/memoryPresets'
 import type { character, Database } from "./storage/database.svelte";
 import { type simpleCharacterArgument } from "./parser/parser.svelte";
@@ -31,6 +32,8 @@ export const SizeStore = writable({
 })
 
 export const loadedStore = writable(false)
+// A started RisuAI account import: the app shows only its screen (boot stops before the DB load).
+export const accountImportBlocking = writable(false)
 export const isTouchDevice = writable(typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches)
 export const DynamicGUI = writable(false)
 export const sideBarClosing = writable(false)
@@ -91,6 +94,7 @@ export const SystemSubmenuIndex = writable(0)
 // mode gear button can deep-link to the Sidebar tab — see src/ts/routing
 // (AccessibilityTab) and Setting/Pages/AccessibilitySettings.svelte.
 export const AccessibilitySubmenuIndex = writable(0)
+export const AdvancedSubmenuIndex = writable(0)
 // Sub-tab indices for the remaining tabbed settings pages. Stores (instead of
 // page-local $state) so the settings search can deep-link to a specific tab —
 // see src/ts/setting/searchIndex.ts (navigateToSearchResult).
@@ -189,11 +193,27 @@ export const loadingOverlayStore = writable<{
     active: boolean,
     text: string,
     onCancel?: (() => void) | null,
+    owner?: symbol,
 }>({
     active: false,
     text: '',
     onCancel: null,
 })
+
+/**
+ * Show the overlay for one operation. The returned function hides it only
+ * while that operation still owns it, so a slow earlier load finishing late
+ * cannot hide the overlay of the load that replaced it.
+ */
+export function claimLoadingOverlay(text: string, onCancel: (() => void) | null = null): () => void {
+    const owner = Symbol('loading-overlay')
+    loadingOverlayStore.set({ active: true, text, onCancel, owner })
+    return () => {
+        if (get(loadingOverlayStore).owner === owner) {
+            loadingOverlayStore.set({ active: false, text: '', onCancel: null })
+        }
+    }
+}
 
 export const QuickSettings = $state({
     open: false,
@@ -204,6 +224,22 @@ export const pluginAlertModalStore = $state({
     open: false,
     errors: [] as PluginSafetyErrors[]
 })
+
+// App editors (fullscreen composer, partial-edit modals) open inside the
+// isolated chat layer. ChatScreen lifts the layer while any is open.
+export const chatEditorOverlay = $state({ count: 0 })
+
+/**
+ * Marks a chat-layer editor as open; call the returned function when it closes.
+ * Meant to be returned from an `$effect`, so the count follows the editor's lifetime.
+ * Untracked so the calling effect does not depend on the count it changes.
+ */
+export function holdChatEditorOverlay(): () => void {
+    untrack(() => { chatEditorOverlay.count++ })
+    return () => {
+        untrack(() => { chatEditorOverlay.count-- })
+    }
+}
 
 export const disableHighlight = writable(true)
 

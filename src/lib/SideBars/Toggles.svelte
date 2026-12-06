@@ -5,7 +5,8 @@
     import { language } from "src/lang";
     import type { PromptItem } from "src/ts/process/prompt";
     import type { character } from "src/ts/storage/database.svelte";
-    import { getCurrentChat, snapshotToggleValues, saveTogglesToChat } from "src/ts/storage/database.svelte";
+    import { getCurrentChat, getToggleKeys, getToggleUnsetValues, parseToggleKeysFromTemplate, snapshotToggleBinding, snapshotToggleValues, saveTogglesToChat } from "src/ts/storage/database.svelte";
+    import { getTogglePinScope } from "src/ts/togglePinScope";
     import { alertConfirm, alertConfirmMulti, alertTogglePresets, notifySuccess } from "src/ts/alert";
     import { requestImmediateSave } from "src/ts/globalApi.svelte";
     import { tooltip } from "src/ts/gui/tooltip";
@@ -28,20 +29,49 @@
 
     let currentChat = $derived(DBState.db.characters[$selectedCharID]?.chats?.[DBState.db.characters[$selectedCharID]?.chatPage])
     let isPinned = $derived(!DBState.db.disableToggleBinding && !!currentChat?.savedToggleValues)
+    let toggleTemplate = $derived.by(() => {
+        // Track chat/module changes so the toggle list re-derives on chat switch
+        const _char = DBState.db.characters[$selectedCharID]
+        void _char?.chats?.[_char?.chatPage]?.modules
+        void _char?.modules
+        void DBState.db.enabledModules
+        void DBState.db.moduleIntergration
+
+        return DBState.db.customPromptTemplateToggle + '\n' +
+            getModuleToggles() + '\n' +
+            ((DBState.db?.characters?.[$selectedCharID] as character)?.customModuleToggle ?? '')
+    })
+    // An unset select reads as its first option ('0'); see getToggleUnsetValues.
+    let unsetToggleValues = $derived(getToggleUnsetValues(toggleTemplate))
+    const normToggle = (key: string, v: string | undefined) => v ?? unsetToggleValues[key] ?? ''
+    // Only the keys loading the pin restores count as changed; toggles the pin
+    // says nothing about keep their value on chat entry (see getTogglePinScope).
+    let pinScope = $derived.by(() => {
+        void toggleTemplate // re-derive on chat, character and module changes
+        return getTogglePinScope(
+            currentChat?.savedToggleValues ?? {},
+            currentChat?.savedToggleUnsetKeys,
+            getToggleKeys(),
+            { keys: parseToggleKeysFromTemplate(toggleTemplate), values: snapshotToggleValues() },
+        )
+    })
+    let pinnedKeys = $derived(pinScope.pinnedKeys)
+
     let dirtyCount = $derived.by(() => {
         if (DBState.db.disableToggleBinding) return 0
         const saved = currentChat?.savedToggleValues
         if (!saved) return 0
         const current = snapshotToggleValues()
-        const allKeys = new Set([...Object.keys(saved), ...Object.keys(current)])
-        const norm = (v: string | undefined) => v ?? ''
         let count = 0
-        for (const key of allKeys) {
-            if (norm(saved[key]) !== norm(current[key])) count++
+        for (const key of pinnedKeys) {
+            if (normToggle(key, saved[key]) !== normToggle(key, current[key])) count++
         }
         return count
     })
     let isDirty = $derived(dirtyCount > 0)
+    // Updating also takes in toggles the pin does not cover yet, which never
+    // count as changed.
+    let canUpdatePin = $derived(isDirty || pinScope.uncoveredKeys.length > 0)
 
     async function pinToChat() {
         const chat = getCurrentChat()
@@ -50,6 +80,7 @@
             const confirmed = await alertConfirm(language.togglePinRemove)
             if (confirmed) {
                 chat.savedToggleValues = undefined
+                chat.savedToggleUnsetKeys = undefined
                 notifySuccess(language.togglePinUnbound)
             }
         } else {
@@ -73,6 +104,7 @@
             ])
             if (sel === 1) {
                 DBState.db.defaultToggleValues = undefined
+                DBState.db.defaultToggleUnsetKeys = undefined
                 void requestImmediateSave()
                 notifySuccess(language.toggleDefaultCleared)
                 return
@@ -81,7 +113,9 @@
         } else if (!(await alertConfirm(language.toggleSetDefaultConfirm))) {
             return
         }
-        DBState.db.defaultToggleValues = snapshotToggleValues()
+        const { values, unsetKeys } = snapshotToggleBinding()
+        DBState.db.defaultToggleValues = values
+        DBState.db.defaultToggleUnsetKeys = unsetKeys
         void requestImmediateSave()
         notifySuccess(language.toggleDefaultSaved)
     }
@@ -126,27 +160,13 @@
         const saved = currentChat?.savedToggleValues
         if (!saved) return false
         const fullKey = `toggle_${key}`
-        const current = DBState.db.globalChatVariables[fullKey] ?? undefined
-        const savedVal = saved[fullKey] ?? undefined
-        if (current === savedVal) return false
-        const norm = (v: string | undefined) => v ?? ''
-        return norm(current) !== norm(savedVal)
+        if (!pinnedKeys.has(fullKey)) return false
+        return normToggle(fullKey, DBState.db.globalChatVariables[fullKey]) !== normToggle(fullKey, saved[fullKey])
     }
 
 
     let groupedToggles = $derived.by(() => {
-        // Track chat/module changes so the toggle list re-derives on chat switch
-        const _char = DBState.db.characters[$selectedCharID]
-        void _char?.chats?.[_char?.chatPage]?.modules
-        void _char?.modules
-        void DBState.db.enabledModules
-        void DBState.db.moduleIntergration
-
-        const ungrouped = parseToggleSyntax(
-            DBState.db.customPromptTemplateToggle + '\n' +
-            getModuleToggles() + '\n' +
-            ((DBState.db?.characters?.[$selectedCharID] as character)?.customModuleToggle ?? '')
-        )
+        const ungrouped = parseToggleSyntax(toggleTemplate)
 
         let groupOpen = false
         // group toggles together between group ... groupEnd
@@ -223,7 +243,15 @@
                     className="shrink-0"
                     checked={DBState.db.globalChatVariables[`toggle_${toggle.key}`] === '1'}
                     onCheckedChange={(checked) => {
-                        DBState.db.globalChatVariables[`toggle_${toggle.key}`] = checked ? '1' : '0'
+                        const fullKey = `toggle_${toggle.key}`
+                        // Turning off a switch the pin holds unset returns it
+                        // to unset, not '0' (CBS reads them differently).
+                        const pin = isPinned ? currentChat?.savedToggleValues : undefined
+                        if (!checked && pin && pin[fullKey] === undefined) {
+                            delete DBState.db.globalChatVariables[fullKey]
+                        } else {
+                            DBState.db.globalChatVariables[fullKey] = checked ? '1' : '0'
+                        }
                     }}
                 />
             </div>
@@ -233,7 +261,11 @@
 
 {#if !DBState.db.disableToggleBinding}
 <div class="text-[11px] text-textcolor2 mt-4 px-1">{language.toggleBindingLabel}</div>
-<div class="flex gap-1 mt-1 items-stretch">
+{/if}
+<!-- The preset list stays available with binding disabled: applying a
+     preset does not depend on it. -->
+<div class="flex gap-1 mt-1 items-stretch" class:justify-end={DBState.db.disableToggleBinding}>
+    {#if !DBState.db.disableToggleBinding}
     {#if isPinned}
         <span use:tooltip={language.togglePinRemove}>
             <ShButton variant="primary" size="icon" onclick={pinToChat}>
@@ -243,9 +275,9 @@
         <span class="flex-1 min-w-0 flex" use:tooltip={language.togglePinUpdate}>
             <ShButton
                 variant={isDirty ? 'destructive' : 'default'}
-                disabled={!isDirty}
+                disabled={!canUpdatePin}
                 className="w-full"
-                onclick={isDirty ? updatePin : undefined}
+                onclick={canUpdatePin ? updatePin : undefined}
             >
                 <SaveIcon size={16} class="shrink-0" />
                 <span class="truncate">{isDirty ? dirtyCount : language.togglePinUpdateLabel}</span>
@@ -259,13 +291,13 @@
             </ShButton>
         </span>
     {/if}
+    {/if}
     <span use:tooltip={language.togglePresetList}>
         <ShButton size="icon" onclick={openPresetList}>
             <FolderHeartIcon size={16} />
         </ShButton>
     </span>
 </div>
-{/if}
 
 {#if !noContainer && groupedToggles.length > 4}
     <div class="h-48 border-darkborderc p-2 border rounded-sm flex flex-col items-start mt-2 overflow-y-auto">
